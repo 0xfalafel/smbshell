@@ -165,6 +165,28 @@ your terminal and removes everything it created.
   `edit` works in both cmd and PowerShell, and both the file and the dir are
   deleted on exit (left in place with `--keep`). The architecture of `edit.exe`
   is up to you — ship an `x64` build for a 64-bit target.
+- Full-screen apps like `edit` probe the host terminal with query escape
+  sequences — OSC **4/5** (palette) and **10/11/12** (fg/bg/cursor) colour
+  queries, DA, DSR, the kitty-keyboard query, XTVERSION, and
+  `CSI 14/16/18/19/20/21 t` window-size reports. Each makes the operator's
+  *local* terminal reply, and over SMB that reply round-trips too slowly — it
+  arrives after the app has started reading input and leaks in as stray text
+  (e.g. `;rgb:a6a6/e2e2/2e2e` or `8;24;80t` at the top of the file). tmux answers
+  such queries itself; we can't, so we strip them on both legs. The reader drops
+  the *query* from the pty output stream (`_filter_output`) so the local terminal
+  never sees it, and — belt-and-suspenders, since many terminals still answer —
+  the writer drops the *reply* from stdin (`_filter_input`) before it reaches the
+  app. The reply would otherwise show up inside `edit` as stray text plus a
+  control char (an OSC colour report ends in BEL, i.e. a phantom Ctrl-G).
+  - This is terminal-dependent: **VTE**-based terminals (GNOME Terminal, Tilix,
+    Blackbox, elementary Terminal) answer the OSC 4 palette queries and so leaked
+    the `;rgb:...` fragments; Alacritty and Kitty don't answer OSC 4, so they
+    never showed it. The fix is terminal-agnostic — on stdin *every* complete OSC
+    is dropped (the terminal only ever sends an OSC up the tty as a query reply),
+    and CSI replies are matched by shape.
+  - Only queries and their replies are touched; colour *sets* (`OSC 4;n;rgb:...`),
+    SGR, cursor moves, mode sets, title push/pop, and every real keystroke
+    (arrows, F-keys, Esc, bracketed paste) pass through untouched.
 - OPSEC: this is a noisy, lab-grade tool — it writes a `.ps1` to `C:\Windows\Temp`
   and creates a service (Event ID 7045). The payload is not obfuscated and the
   named pipes are granted a permissive DACL. Intended for **authorized** testing,

@@ -393,6 +393,16 @@ class SmbShell(object):
         # 'cd'. C:\Windows\Temp is a predictable, writable default for uploads.
         self.rcwd = r"C:\Windows\Temp"
 
+        # Streaming filter state for stripping terminal *queries* from pty output
+        # (see _filter_output): 0=normal, 1=after ESC, 2=inside OSC, 3=ESC in OSC,
+        # 4=inside CSI.
+        self._osc_state = 0
+        self._osc_buf = bytearray()
+        # Streaming filter state for stripping terminal query *replies* from stdin
+        # (see _filter_input) before they reach the remote app.
+        self._in_state = 0
+        self._in_buf = bytearray()
+
     # -- connections -------------------------------------------------------
     def _connect(self, timeout=LOGIN_TIMEOUT):
         c = SMBConnection(self.target, self.target, sess_port=self.port, timeout=timeout)
@@ -530,6 +540,217 @@ class SmbShell(object):
         raise RuntimeError("timed out opening pipe '%s': %s" % (pipe_name, last))
 
     # -- interactive loop --------------------------------------------------
+    # Terminal *queries* an app sends to probe the host terminal. Each makes the
+    # local terminal reply; over SMB that reply round-trips too slowly and leaks
+    # into the app as stray input (e.g. ';rgb:...' or '8;24;80t' at the top of a
+    # file in `edit`). tmux answers these itself; we can't, so we drop the query
+    # and the app falls back to defaults.
+    #
+    # OSC colour queries. Apps probe both the dynamic colours (fg/bg/cursor,
+    # OSC 10/11/12) and, like `edit`, the whole 16-entry palette (OSC 4;n;? -
+    # VTE answers every one; that palette reply, e.g. ';rgb:a6a6/e2e2/2e2e' for
+    # colour 2, is the leak Blackbox/Tilix/elementary show). OSC 5;n;? is the
+    # special-colour variant. Only the query form (trailing ';?') is matched, so
+    # colour *sets* (';rgb:...') pass through untouched.
+    #   OSC 10/11/12   ESC ] 1[012] ; ?
+    #   OSC 4/5        ESC ] [45] ; <n> ; ?
+    _OSC_COLOR_QUERY = re.compile(rb"^\x1b\](?:1[012];|[45];[0-9]+;)\?")
+    # CSI queries that elicit a reply. We match the *whole* CSI sequence so normal
+    # output (SGR colours, cursor moves, mode sets ?...h/l, title push/pop 22/23 t)
+    # is never touched - only these report requests are dropped:
+    #   DA1/2/3     ESC [ [>=]? digits c       -> ESC [ ? ... c
+    #   DSR         ESC [ ?? digits n          -> ESC [ ... n / ESC [ r ; c R
+    #   kitty kbd   ESC [ ? u                  -> ESC [ ? flags u
+    #   DECRQM      ESC [ ? digits/;  $ p      -> ESC [ ? ... $ y
+    #   XTVERSION   ESC [ > digits? q          -> DCS > | ... ST
+    #   window ops  ESC [ (14|16|18|19|20|21) t-> ESC [ 8 ; r ; c t  etc.
+    _CSI_QUERY = re.compile(rb"""^\x1b\[(?:
+          [>=]?[0-9]*c
+        | \??[0-9]+n
+        | \?u
+        | \?[0-9;]*\$p
+        | >[0-9]*q
+        | (?:14|16|18|19|20|21)t
+        )$""", re.VERBOSE)
+
+    def _filter_output(self, data):
+        """Strip terminal *queries* from pty output so the local terminal never
+        replies to them (its reply would leak into the app over the slow SMB
+        channel). Streaming: a partial sequence is carried in self._osc_buf across
+        reads. States: 0=normal, 1=after ESC, 2=inside OSC, 3=ESC inside OSC,
+        4=inside CSI.
+        """
+        res = bytearray()
+        buf = self._osc_buf
+        st = self._osc_state
+        for byte in data:
+            if st == 0:
+                if byte == 0x1b:            # ESC - might begin OSC or CSI
+                    buf = bytearray((0x1b,))
+                    st = 1
+                else:
+                    res.append(byte)
+            elif st == 1:
+                if byte == 0x5d:            # ']' -> OSC introducer
+                    buf.append(byte)
+                    st = 2
+                elif byte == 0x5b:          # '[' -> CSI introducer
+                    buf.append(byte)
+                    st = 4
+                else:                       # not OSC/CSI; flush ESC and reprocess
+                    res.extend(buf)
+                    buf = bytearray()
+                    if byte == 0x1b:
+                        buf = bytearray((0x1b,))
+                        st = 1
+                    else:
+                        res.append(byte)
+                        st = 0
+            elif st == 2:
+                buf.append(byte)
+                if byte == 0x07:            # BEL terminator
+                    res.extend(self._emit_osc(buf)); buf = bytearray(); st = 0
+                elif byte == 0x1b:          # maybe start of ST (ESC '\')
+                    st = 3
+                elif len(buf) > 512:        # runaway; pass through untouched
+                    res.extend(buf); buf = bytearray(); st = 0
+            elif st == 3:
+                buf.append(byte)
+                if byte == 0x5c:            # '\' -> ST terminator
+                    res.extend(self._emit_osc(buf)); buf = bytearray(); st = 0
+                else:
+                    st = 2                  # lone ESC inside OSC; keep collecting
+            else:  # st == 4: inside CSI, collecting params/intermediates
+                if byte == 0x1b:            # ESC aborts this CSI; flush, restart
+                    res.extend(buf)
+                    buf = bytearray((0x1b,)); st = 1
+                elif 0x40 <= byte <= 0x7e:  # final byte -> sequence complete
+                    buf.append(byte)
+                    res.extend(self._emit_csi(buf)); buf = bytearray(); st = 0
+                elif 0x20 <= byte <= 0x3f:  # params (0x30-0x3f) / intermediates
+                    buf.append(byte)
+                    if len(buf) > 128:      # runaway; pass through untouched
+                        res.extend(buf); buf = bytearray(); st = 0
+                else:                       # stray C0 control; flush and reprocess
+                    res.extend(buf); buf = bytearray(); st = 0
+                    res.append(byte)
+        self._osc_buf = buf
+        self._osc_state = st
+        return bytes(res)
+
+    def _emit_osc(self, buf):
+        """A complete OSC sequence: drop it if it is a colour query, else keep it."""
+        return b"" if self._OSC_COLOR_QUERY.match(bytes(buf)) else bytes(buf)
+
+    def _emit_csi(self, buf):
+        """A complete CSI sequence: drop it if it is a terminal query, else keep it."""
+        return b"" if self._CSI_QUERY.match(bytes(buf)) else bytes(buf)
+
+    # Terminal query *replies* that leak back up stdin when the local terminal
+    # (not us) answers a query the app sent - e.g. VTE terminals (Blackbox, Tilix,
+    # elementary) answer `edit`'s OSC 4 palette queries and the reports arrive in
+    # the file as ';rgb:a6a6/e2e2/2e2e' (palette colour 2) plus a Ctrl-G (the BEL
+    # terminator). We can't stop the terminal replying, so we strip the reply here
+    # before forwarding stdin to the pty.
+    #
+    # OSC: a human never types ESC], and the terminal only ever sends an OSC up the
+    # tty as a reply to a query the app made (colours, clipboard, ...), so we drop
+    # *every* complete OSC on stdin - no need to enumerate which (see _emit_in_osc).
+    # CSI: match only reply shapes; arrow/nav/function keys are CSI ending in @-~
+    # letters or '~', never the c/n/R/u/t/$y finals below, so they pass through.
+    _IN_CSI_REPLY = re.compile(rb"""^\x1b\[(?:
+          [?>=]?[0-9;]*c          # DA1/2/3 reply (ESC[?...c etc.)
+        | \??[0-9]+n              # DSR reply (ESC[0n / ESC[?...n)
+        | [0-9]+;[0-9]+R          # cursor-position report (ESC[row;colR)
+        | \?[0-9;]*u              # kitty-keyboard flags reply (ESC[?...u)
+        | \?[0-9;]*\$y            # DECRPM reply (ESC[?...$y)
+        | [0-9]+(?:;[0-9]+)*t     # window-size report (ESC[8;r;ct etc.)
+        )$""", re.VERBOSE)
+
+    def _filter_input(self, data):
+        """Strip terminal query *replies* from stdin before they reach the remote
+        app. Carries a partial sequence across reads in self._in_buf. A dangling
+        lone ESC (st 1) is flushed at end of call so the Escape key is never held;
+        replies arrive atomically so this does not miss them. States: 0=normal,
+        1=after ESC, 2=inside OSC, 3=ESC inside OSC, 4=inside CSI, 5=inside DCS,
+        6=ESC inside DCS.
+        """
+        res = bytearray()
+        buf = self._in_buf
+        st = self._in_state
+
+        def emit_osc():
+            return b""   # any complete OSC on stdin is a query reply; drop it
+
+        def emit_csi():
+            return b"" if self._IN_CSI_REPLY.match(bytes(buf)) else bytes(buf)
+
+        for byte in data:
+            if st == 0:
+                if byte == 0x1b:
+                    buf = bytearray((0x1b,)); st = 1
+                else:
+                    res.append(byte)
+            elif st == 1:                   # after ESC
+                if byte == 0x5d:            # ']' -> OSC
+                    buf.append(byte); st = 2
+                elif byte == 0x5b:          # '[' -> CSI
+                    buf.append(byte); st = 4
+                elif byte == 0x50:          # 'P' -> DCS
+                    buf.append(byte); st = 5
+                else:                       # not a reply introducer; flush ESC, reprocess
+                    res.extend(buf); buf = bytearray()
+                    if byte == 0x1b:
+                        buf = bytearray((0x1b,)); st = 1
+                    else:
+                        res.append(byte); st = 0
+            elif st == 2:                   # inside OSC
+                buf.append(byte)
+                if byte == 0x07:            # BEL
+                    res.extend(emit_osc()); buf = bytearray(); st = 0
+                elif byte == 0x1b:          # maybe ST (ESC '\')
+                    st = 3
+                elif len(buf) > 512:        # runaway; forward untouched
+                    res.extend(buf); buf = bytearray(); st = 0
+            elif st == 3:                   # ESC inside OSC
+                buf.append(byte)
+                if byte == 0x5c:            # ST terminator
+                    res.extend(emit_osc()); buf = bytearray(); st = 0
+                else:
+                    st = 2
+            elif st == 4:                   # inside CSI
+                if byte == 0x1b:            # ESC aborts; flush, restart
+                    res.extend(buf); buf = bytearray((0x1b,)); st = 1
+                elif 0x40 <= byte <= 0x7e:  # final byte
+                    buf.append(byte)
+                    res.extend(emit_csi()); buf = bytearray(); st = 0
+                elif 0x20 <= byte <= 0x3f:  # params / intermediates
+                    buf.append(byte)
+                    if len(buf) > 128:      # runaway; forward untouched
+                        res.extend(buf); buf = bytearray(); st = 0
+                else:                       # stray control; flush and reprocess
+                    res.extend(buf); buf = bytearray(); st = 0
+                    res.append(byte)
+            elif st == 5:                   # inside DCS
+                buf.append(byte)
+                if byte == 0x1b:
+                    st = 6
+                elif len(buf) > 512:
+                    res.extend(buf); buf = bytearray(); st = 0
+            else:  # st == 6: ESC inside DCS
+                buf.append(byte)
+                if byte == 0x5c:            # ST -> drop whole DCS (never user input)
+                    buf = bytearray(); st = 0
+                else:
+                    st = 5
+        # Never hold a lone ESC across reads: it would stall the Escape key. Replies
+        # arrive atomically, so flushing a dangling ESC can't lose one.
+        if st == 1:
+            res.extend(buf); buf = bytearray(); st = 0
+        self._in_buf = buf
+        self._in_state = st
+        return bytes(res)
+
     def reader_loop(self, conn, tid, fid):
         """pty output (remote) -> local stdout."""
         out = sys.stdout.buffer
@@ -543,6 +764,9 @@ class SmbShell(object):
                     break
                 if not data:
                     break
+                data = self._filter_output(data)
+                if not data:
+                    continue
                 # Serialize with the local command prompt so remote output never
                 # interleaves with it (see _command_prompt).
                 with self.io_lock:
@@ -564,6 +788,9 @@ class SmbShell(object):
                 data = os.read(stdin_fd, 4096)
                 if not data:
                     break
+                data = self._filter_input(data)   # strip leaked terminal query replies
+                if not data:
+                    continue
                 if escape_on:
                     self._apply_escape(data)   # sends bytes itself; may open prompt/disconnect
                     if self.stop.is_set():
