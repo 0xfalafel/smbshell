@@ -47,7 +47,6 @@ import time
 try:
     from impacket.smbconnection import SMBConnection
     from impacket.dcerpc.v5 import transport, scmr
-    from impacket import nt_errors
     from impacket.smb3structs import (
         FILE_READ_DATA, FILE_WRITE_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
         FILE_NON_DIRECTORY_FILE, FILE_OPEN,
@@ -55,16 +54,6 @@ try:
 except ImportError:
     sys.stderr.write("[!] impacket is required:  pip install impacket  (or apt install python3-impacket)\n")
     raise
-
-# Pipe-state NT errors that mean "channel is gone".
-_PIPE_GONE = {
-    nt_errors.STATUS_PIPE_BROKEN,
-    nt_errors.STATUS_PIPE_DISCONNECTED,
-    nt_errors.STATUS_PIPE_CLOSING,
-    nt_errors.STATUS_PIPE_EMPTY,       # NOWAIT read with no data; shouldn't happen (we use PIPE_WAIT)
-    nt_errors.STATUS_END_OF_FILE,
-    nt_errors.STATUS_FILE_CLOSED if hasattr(nt_errors, "STATUS_FILE_CLOSED") else 0xC0000128,
-}
 
 # ---------------------------------------------------------------------------
 # ConPTY payload (server-side). Authoritative copy; payload/Invoke-ConPtyPipeShell.ps1
@@ -548,10 +537,9 @@ class SmbShell(object):
             while not self.stop.is_set():
                 try:
                     data = conn.readFile(tid, fid, bytesToRead=65536, singleCall=True)
-                except Exception as e:
-                    code = getattr(e, "get_error_code", lambda: None)()
-                    if code in _PIPE_GONE or code is None:
-                        break
+                except Exception:
+                    # Any read failure means the channel is gone (remote process
+                    # exited, or we shut the socket down on disconnect) - just stop.
                     break
                 if not data:
                     break
