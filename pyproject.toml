@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smbshell"
+version = "0.1.0"
+description = "A psexec-style, fully-interactive ConPTY shell over SMB"
+readme = "README.md"
+requires-python = ">=3.8"
+authors = [{ name = "0xfalafel" }]
+keywords = ["smb", "psexec", "conpty", "pentest", "impacket", "shell", "pty"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+dependencies = ["impacket"]
+
+[project.urls]
+Homepage = "https://github.com/0xfalafel/smbshell"
+Repository = "https://github.com/0xfalafel/smbshell"
+Issues = "https://github.com/0xfalafel/smbshell/issues"
+
+[project.scripts]
+smbshell = "smbshell:main"
+
+# Single-module project: ship smbshell.py only. The ConPTY payload is embedded in
+# it (PAYLOAD_PS1), so no data files are needed; payload/ is a readable reference.
+[tool.setuptools]
+py-modules = ["smbshell"]

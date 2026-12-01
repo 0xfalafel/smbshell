@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Packaging / build
+build/
+dist/
+*.egg-info/
+
+# Virtualenvs
+.venv/
+venv/
+
+# Local test artifacts
+edit.exe
+*.exe
+hi.txt
+hello.txt

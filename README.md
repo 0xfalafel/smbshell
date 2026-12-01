@@ -18,6 +18,43 @@ when the target is only reachable on 445.
 > Inspired by antonioCoco's **ConPtyShell**, re-worked to use an SMB named-pipe
 > transport instead of a TCP socket.
 
+## Install
+
+Install straight from GitHub with [pipx](https://pipx.pypa.io/) (gets you an
+isolated environment and a `smbshell` command on your `PATH`):
+
+```
+pipx install git+https://github.com/0xfalafel/smbshell
+```
+
+Upgrade or remove later with:
+
+```
+pipx upgrade smbshell      # pull the latest from GitHub
+pipx uninstall smbshell
+```
+
+Or with plain `pip` (ideally inside a virtualenv):
+
+```
+pip install git+https://github.com/0xfalafel/smbshell
+```
+
+Either way the only dependency, [impacket](https://github.com/fortra/impacket),
+is pulled in automatically, and the ConPTY payload is embedded in the module — no
+extra files to carry.
+
+To hack on it instead, clone and install editable:
+
+```
+git clone https://github.com/0xfalafel/smbshell
+cd smbshell
+pipx install --editable .      # or: pip install -e .
+```
+
+> The installed command is `smbshell`; running the script directly as
+> `python3 smbshell.py` (or `./smbshell.py`) also works if you'd rather not install.
+
 ## Usage
 
 ```
@@ -207,5 +244,7 @@ your terminal and removes everything it created.
 ## Files
 
 - `smbshell.py` — the client (self-contained; embeds the payload).
+- `pyproject.toml` — packaging metadata; defines the `smbshell` entry point and
+  the `impacket` dependency for `pipx`/`pip` installs.
 - `payload/Invoke-ConPtyPipeShell.ps1` — readable standalone copy of the
   server-side ConPTY payload (kept in sync with the embedded copy).
