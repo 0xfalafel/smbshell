@@ -37,6 +37,7 @@ import random
 import re
 import select
 import shlex
+import socket
 import signal
 import string
 import sys
@@ -327,6 +328,24 @@ def split_remote(path):
     return m.group(1).upper() + "$", m.group(2).replace("/", "\\")
 
 
+def normalize_win_path(p):
+    """Collapse '.'/'..' in an absolute 'X:\\...' path (purely lexical)."""
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", p.replace("/", "\\"))
+    if not m:
+        return p
+    drive = m.group(1).upper() + ":"
+    parts = []
+    for seg in m.group(2).split("\\"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(seg)
+    return drive + "\\" + "\\".join(parts)
+
+
 def enable_keepalive(conn):
     """Best-effort TCP keepalive so an idle reader notices a dead peer."""
     try:
@@ -378,6 +397,12 @@ class SmbShell(object):
         self._stdin_fd = None
         self._old_termios = None
         self._interactive = False
+
+        # Working directory for the transfer prompt. It is the prompt's own base
+        # for relative remote paths - NOT the interactive shell's cwd, which the
+        # separate SMB transfer session can't see. Shown in the prompt, set with
+        # 'cd'. C:\Windows\Temp is a predictable, writable default for uploads.
+        self.rcwd = r"C:\Windows\Temp"
 
     # -- connections -------------------------------------------------------
     def _connect(self, timeout=LOGIN_TIMEOUT):
@@ -691,6 +716,21 @@ class SmbShell(object):
             sys.stdout.buffer.write(ch)      # echo the raw byte (UTF-8 safe)
             sys.stdout.buffer.flush()
 
+    def _resolve_remote(self, p):
+        """Resolve a user-typed remote path against the prompt's working dir.
+
+        Absolute ('C:\\...') stays as-is; a leading '\\' is rooted on the current
+        drive; anything else is taken relative to self.rcwd. '.'/'..' collapse.
+        """
+        q = p.replace("/", "\\")
+        if re.match(r"^[A-Za-z]:\\", q):
+            full = q
+        elif q.startswith("\\"):
+            full = self.rcwd.split(":", 1)[0] + ":" + q
+        else:
+            full = self.rcwd.rstrip("\\") + "\\" + q
+        return normalize_win_path(full)
+
     def _command_prompt(self):
         """Local prompt for get/put. Stays in raw mode; Ctrl-C/Ctrl-D or an empty
         line resumes the pty session."""
@@ -700,7 +740,7 @@ class SmbShell(object):
             self._pr("[*] Transfer prompt - 'help' for commands, "
                      "empty line (or Ctrl-C) to resume.")
             while True:
-                line = self._read_line_raw("smbshell> ")
+                line = self._read_line_raw("smbshell:%s> " % self.rcwd)
                 if line is None:             # Ctrl-C / Ctrl-D / EOF -> resume
                     break
                 line = line.strip()
@@ -710,12 +750,27 @@ class SmbShell(object):
                     break
             self._pr()
 
+    @staticmethod
+    def _split_cmd(line):
+        """Tokenize a prompt line. Uses non-POSIX mode so Windows backslashes are
+        kept literally (POSIX mode would treat '\\' as an escape), then strips any
+        surrounding quotes so paths with spaces can be quoted."""
+        toks = shlex.split(line, posix=False)
+        out = []
+        for t in toks:
+            if len(t) >= 2 and t[0] == t[-1] and t[0] in ("\"", "'"):
+                t = t[1:-1]
+            out.append(t)
+        return out
+
     def _run_transfer_cmd(self, line):
         """Execute one prompt command. Returns False to resume the session."""
         try:
-            parts = shlex.split(line)
+            parts = self._split_cmd(line)
         except ValueError as e:
             self._pr("[!] parse error: %s" % e)
+            return True
+        if not parts:
             return True
         cmd = parts[0].lower()
         args = parts[1:]
@@ -723,15 +778,39 @@ class SmbShell(object):
             self._do_get(args)
         elif cmd in ("put", "upload"):
             self._do_put(args)
+        elif cmd in ("ls", "dir"):
+            self._do_ls(args)
+        elif cmd in ("lls", "ldir"):
+            self._do_lls(args)
+        elif cmd in ("cd", "rcd"):
+            if args:
+                self.rcwd = self._resolve_remote(args[0])
+            self._pr("remote dir: %s" % self.rcwd)
+        elif cmd in ("pwd", "rpwd"):
+            self._pr("remote dir: %s" % self.rcwd)
+        elif cmd == "lpwd":
+            self._pr("local dir:  %s" % os.getcwd())
+        elif cmd == "lcd":
+            if not args:
+                self._pr("usage: lcd <local-dir>")
+            else:
+                try:
+                    os.chdir(os.path.expanduser(args[0]))
+                    self._pr("local dir:  %s" % os.getcwd())
+                except OSError as e:
+                    self._pr("[!] lcd failed: %s" % e)
         elif cmd in ("help", "?"):
-            self._pr("  get <remote> [local]   download a file from the target (admin shares)")
-            self._pr("  put <local> <remote>   upload a file to the target")
-            self._pr("  <empty line>           resume the shell")
-            self._pr("  exit                   close the whole session")
-            self._pr("  remote paths are absolute with a drive letter, e.g. C:\\Users\\me\\f.txt")
-        elif cmd in ("exit", "quit", "disconnect"):
-            self.stop.set()
-            return False
+            self._pr("  get <remote> [local]   download to the local current folder (keeps the name)")
+            self._pr("  put <local> [remote]   upload (to the remote dir below if no path given)")
+            self._pr("  ls [remote]            list a remote dir (the remote dir below by default)")
+            self._pr("  lls [local]            list a local dir (the local dir by default)")
+            self._pr("  cd [dir] / pwd         show or change the remote dir (base for relative paths)")
+            self._pr("  lcd [dir] / lpwd       show or change the local dir")
+            self._pr("  exit / <empty line>    leave this prompt, back to the shell")
+            self._pr("  (to end the whole session, use the '%s.' escape)" % escape_display(self.escape))
+            self._pr("  a relative remote path is taken under the remote dir; 'C:\\...' is absolute")
+        elif cmd in ("exit", "quit"):
+            return False            # leave the prompt only; resume the shell
         else:
             self._pr("[!] unknown command: %s (try 'help')" % cmd)
         return True
@@ -740,7 +819,7 @@ class SmbShell(object):
         if not args:
             self._pr("usage: get <remote-path> [local-path]")
             return
-        remote = args[0]
+        remote = self._resolve_remote(args[0])
         local = args[1] if len(args) > 1 else (
             os.path.basename(remote.replace("\\", "/").rstrip("/")) or "download.bin")
         try:
@@ -777,13 +856,21 @@ class SmbShell(object):
                 pass
 
     def _do_put(self, args):
-        if len(args) < 2:
-            self._pr("usage: put <local-path> <remote-path>")
+        if not args:
+            self._pr("usage: put <local-path> [remote-path]")
             return
-        local, remote = args[0], args[1]
+        local = os.path.expanduser(args[0])
         if not os.path.isfile(local):
             self._pr("[!] local file not found: %s" % local)
             return
+        # No remote given -> upload into the remote dir with the same name. A
+        # remote ending in '\' is a directory; keep the local basename.
+        if len(args) > 1:
+            remote = self._resolve_remote(args[1])
+            if args[1].rstrip().endswith(("\\", "/")):
+                remote = remote.rstrip("\\") + "\\" + os.path.basename(local)
+        else:
+            remote = self.rcwd.rstrip("\\") + "\\" + os.path.basename(local)
         try:
             share, path = split_remote(remote)
         except ValueError as e:
@@ -818,6 +905,68 @@ class SmbShell(object):
                 conn.close()
             except Exception:
                 pass
+
+    def _print_listing(self, label, dirs, files):
+        self._pr("%s:" % label)
+        if not dirs and not files:
+            self._pr("  (empty)")
+        for name in sorted(dirs, key=str.lower):
+            self._pr("  <DIR>  %12s  %s" % ("", name))
+        for name, size in sorted(files, key=lambda x: x[0].lower()):
+            self._pr("  %5s  %12s  %s" % ("", human_bytes(size), name))
+
+    def _do_ls(self, args):
+        target = self._resolve_remote(args[0]) if args else self.rcwd
+        try:
+            share, path = split_remote(target)
+        except ValueError as e:
+            self._pr("[!] %s" % e)
+            return
+        pattern = (path.rstrip("\\") + "\\*") if path else "*"
+        try:
+            conn = self._connect()
+        except Exception as e:
+            self._pr("[!] connect failed: %s" % e)
+            return
+        try:
+            entries = conn.listPath(share, pattern)
+        except Exception as e:
+            self._pr("[!] ls failed: %s" % e)
+            return
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        dirs, files = [], []
+        for f in entries:
+            name = f.get_longname()
+            if name in (".", ".."):
+                continue
+            if f.is_directory():
+                dirs.append(name)
+            else:
+                files.append((name, f.get_filesize()))
+        self._print_listing(target, dirs, files)
+
+    def _do_lls(self, args):
+        d = os.path.expanduser(args[0]) if args else "."
+        try:
+            names = os.listdir(d)
+        except OSError as e:
+            self._pr("[!] lls failed: %s" % e)
+            return
+        dirs, files = [], []
+        for name in names:
+            full = os.path.join(d, name)
+            if os.path.isdir(full):
+                dirs.append(name)
+            else:
+                try:
+                    files.append((name, os.path.getsize(full)))
+                except OSError:
+                    files.append((name, 0))
+        self._print_listing(os.path.abspath(d), dirs, files)
 
     def resize_loop(self, conn, tid, fid):
         """On SIGWINCH, send the new terminal size to the pty (ResizePseudoConsole)."""
@@ -906,6 +1055,15 @@ class SmbShell(object):
         finally:
             self.stop.set()
             self.winch.set()  # unblock resize thread
+            # The reader thread is parked in a blocking SMB read on conn_out; if we
+            # disconnected while the remote shell was still alive it will never
+            # return on its own, and touching conn_out from here would deadlock on
+            # the shared socket. Shut that socket down so the read fails out first.
+            try:
+                conn_out.getSMBServer().get_socket().shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            rt.join(timeout=3)
             if prev_winch is not None:
                 try:
                     signal.signal(signal.SIGWINCH, prev_winch)

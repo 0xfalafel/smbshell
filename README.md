@@ -55,20 +55,34 @@ At the `smbshell>` prompt:
 ```
 ~C
 [*] Transfer prompt - 'help' for commands, empty line (or Ctrl-C) to resume.
-smbshell> get C:\Windows\Temp\report.txt ./report.txt
-[+] got C:\Windows\Temp\report.txt -> ./report.txt  (2.3 MB in 0.4s)
-smbshell> put ./tool.exe C:\Windows\Temp\tool.exe
-[+] put ./tool.exe -> C:\Windows\Temp\tool.exe  (811.0 KB in 0.2s)
-smbshell>            # empty line, Ctrl-C or Ctrl-D resumes the shell
+smbshell:C:\Windows\Temp> cd C:\inetpub\wwwroot
+remote dir: C:\inetpub\wwwroot
+smbshell:C:\inetpub\wwwroot> get web.config
+[+] got C:\inetpub\wwwroot\web.config -> ./web.config  (4.1 KB in 0.1s)
+smbshell:C:\inetpub\wwwroot> put ./tool.exe
+[+] put ./tool.exe -> C:\inetpub\wwwroot\tool.exe  (811.0 KB in 0.2s)
+smbshell:C:\inetpub\wwwroot>        # empty line / Ctrl-C / Ctrl-D resumes the shell
 ```
 
-- `get <remote> [local]` downloads; `put <local> <remote>` uploads.
-- The prompt runs with the terminal still in raw mode and does its own line
-  editing (Backspace, Ctrl-U to clear, Ctrl-C/Ctrl-D to leave).
-- Remote paths are absolute with a drive letter (`C:\...`); they go over the
-  **admin shares** (`C$`), so they run with **your** credentials, independent of
-  whatever account the shell process runs as.
-- Transfers use a fresh SMB connection and don't disturb the live session.
+The prompt shows a **remote working directory** (it starts at `C:\Windows\Temp`):
+
+- `get <remote> [local]` downloads. The **local** side defaults to the current
+  folder with the original filename, so `get web.config` just drops `./web.config`.
+- `put <local> [remote]` uploads. With **no remote path** it lands in the remote
+  working dir keeping the local name; a remote ending in `\` is treated as a dir.
+- `ls [remote]` / `lls [local]` list a remote or local directory (defaulting to
+  the remote and local working dirs).
+- `cd [dir]` / `pwd` change or show the remote dir; `lcd` / `lpwd` do the same
+  locally. A relative path is taken under the remote dir; `C:\...` is absolute.
+- `exit` (or an empty line / Ctrl-C / Ctrl-D) just **leaves the prompt** and
+  returns you to the shell — to end the whole session use the `~.` escape.
+- Paths may be quoted for spaces (`put x "C:\Program Files\y.exe"`); backslashes
+  are kept literally.
+- The remote dir is the prompt's own base — **not** the interactive shell's cwd.
+  Transfers go over the **admin shares** (`C$`) on a fresh SMB connection with
+  **your** credentials (independent of the shell's account) and don't disturb the
+  live session. The prompt stays in raw mode and does its own line editing
+  (Backspace, Ctrl-U to clear, Ctrl-C/Ctrl-D to leave).
 
 ### Examples
 
