@@ -76,6 +76,10 @@ The prompt shows a **remote working directory** (it starts at `C:\Windows\Temp`)
   locally. A relative path is taken under the remote dir; `C:\...` is absolute.
 - `exit` (or an empty line / Ctrl-C / Ctrl-D) just **leaves the prompt** and
   returns you to the shell — to end the whole session use the `~.` escape.
+- **Tab completes paths** for the argument under the cursor — local files for the
+  local side (`put`, `lls`, `lcd`) and remote files over SMB for the remote side
+  (`get`, `ls`, `cd`). A unique match fills in; otherwise it extends to the common
+  prefix and lists the candidates.
 - Paths may be quoted for spaces (`put x "C:\Program Files\y.exe"`); backslashes
   are kept literally.
 - The remote dir is the prompt's own base — **not** the interactive shell's cwd.

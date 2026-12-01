@@ -698,11 +698,131 @@ class SmbShell(object):
                     sys.stdout.buffer.flush()
                     del buf[:]
                 continue
+            if b == 0x09:                    # Tab -> path completion
+                self._complete_line(prompt, buf)
+                continue
             if b < 0x20:                     # ignore other control bytes
                 continue
             buf.append(b)
             sys.stdout.buffer.write(ch)      # echo the raw byte (UTF-8 safe)
             sys.stdout.buffer.flush()
+
+    def _redraw(self, prompt, buf):
+        """Repaint the current input line (used after a completion rewrites it)."""
+        sys.stdout.buffer.write(b"\r\x1b[K")          # CR + clear to end of line
+        sys.stdout.buffer.write(prompt.encode("utf-8", "replace"))
+        sys.stdout.buffer.write(bytes(buf))
+        sys.stdout.buffer.flush()
+
+    @staticmethod
+    def _completion_target(cmd, argno):
+        """Map (command, 1-based arg index) to (scope, dirs_only), or None."""
+        table = {
+            "put": {1: ("local", False), 2: ("remote", False)},
+            "upload": {1: ("local", False), 2: ("remote", False)},
+            "get": {1: ("remote", False), 2: ("local", False)},
+            "download": {1: ("remote", False), 2: ("local", False)},
+            "ls": {1: ("remote", False)},
+            "dir": {1: ("remote", False)},
+            "lls": {1: ("local", False)},
+            "ldir": {1: ("local", False)},
+            "cd": {1: ("remote", True)},
+            "rcd": {1: ("remote", True)},
+            "lcd": {1: ("local", True)},
+        }
+        return table.get(cmd, {}).get(argno)
+
+    def _local_matches(self, word, dirs_only):
+        """Local filesystem completions for `word` as (replacement, is_dir)."""
+        import glob
+        out = []
+        home = os.path.expanduser("~")
+        for p in glob.glob(os.path.expanduser(word) + "*"):
+            is_dir = os.path.isdir(p)
+            if dirs_only and not is_dir:
+                continue
+            repl = p
+            if word.startswith("~") and p.startswith(home):   # re-contract ~
+                repl = "~" + p[len(home):]
+            out.append((repl, is_dir))
+        return sorted(out, key=lambda x: x[0].lower())
+
+    def _remote_matches(self, word, dirs_only):
+        """Remote (SMB) completions for `word` as (replacement, is_dir)."""
+        w = word.replace("/", "\\")
+        idx = w.rfind("\\")
+        dirpart, base = (w[:idx + 1], w[idx + 1:]) if idx >= 0 else ("", w)
+        listdir = self._resolve_remote(dirpart) if dirpart else self.rcwd
+        try:
+            share, rel = split_remote(listdir)
+        except ValueError:
+            return []
+        pattern = (rel.rstrip("\\") + "\\*") if rel else "*"
+        try:
+            conn = self._connect()
+        except Exception:
+            return []
+        try:
+            entries = conn.listPath(share, pattern)
+        except Exception:
+            return []
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        out = []
+        bl = base.lower()
+        for f in entries:
+            name = f.get_longname()
+            if name in (".", ".."):
+                continue
+            if not name.lower().startswith(bl):
+                continue
+            is_dir = f.is_directory()
+            if dirs_only and not is_dir:
+                continue
+            out.append((dirpart + name, is_dir))
+        return sorted(out, key=lambda x: x[0].lower())
+
+    def _complete_line(self, prompt, buf):
+        """Tab completion for the path token under the cursor (always at end)."""
+        s = bytes(buf).decode("utf-8", "replace")
+        parts = s.split(" ")
+        word = parts[-1]
+        before = [p for p in parts[:-1] if p != ""]
+        if not before:
+            return                       # still typing the command itself
+        tgt = self._completion_target(before[0].lower(), len(before))
+        if not tgt:
+            return
+        scope, dirs_only = tgt
+        if scope == "local":
+            matches, sep, word_cmp = self._local_matches(word, dirs_only), os.sep, word
+        else:
+            matches, sep, word_cmp = self._remote_matches(word, dirs_only), "\\", word.replace("/", "\\")
+        if not matches:
+            return
+        repls = [m[0] for m in matches]
+        if len(matches) == 1:
+            repl, is_dir = matches[0]
+            parts[-1] = repl + (sep if is_dir else "")
+            buf[:] = " ".join(parts).encode("utf-8")
+            self._redraw(prompt, buf)
+            return
+        common = os.path.commonprefix(repls)
+        if len(common) > len(word_cmp):
+            parts[-1] = common
+            buf[:] = " ".join(parts).encode("utf-8")
+            self._redraw(prompt, buf)
+        else:                            # ambiguous -> list candidates
+            self._pr("")
+            names = []
+            for repl, is_dir in matches:
+                base = re.split(r"[\\/]", repl)[-1]
+                names.append(base + (sep if is_dir else ""))
+            self._pr("  ".join(names))
+            self._redraw(prompt, buf)
 
     def _resolve_remote(self, p):
         """Resolve a user-typed remote path against the prompt's working dir.
