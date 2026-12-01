@@ -8,6 +8,8 @@ Windows Pseudo Console (ConPTY) on the target and tunnels its raw byte stream
 back over SMB named pipes, giving you a *fully interactive* terminal: arrow
 keys, tab-completion, Ctrl-C, ANSI colours, full-screen TUIs, PowerShell PSRL,
 live window resize - all over port 445, no extra listener or return path needed.
+An ssh-style escape (`~C`) opens a local prompt for get/put file transfer over
+the same SMB session.
 
     Delivery (psexec-style):  upload ConPTY payload -> ADMIN$\\Temp,
                               launch it via a transient Windows service.
@@ -32,7 +34,9 @@ For authorized security testing / administration only.
 import argparse
 import os
 import random
+import re
 import select
+import shlex
 import signal
 import string
 import sys
@@ -279,6 +283,50 @@ def log(msg):
     sys.stderr.flush()
 
 
+def human_bytes(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024.0:
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+    return "%.1f PB" % n
+
+
+def escape_display(b):
+    """Human-readable form of an escape byte, e.g. ord('~')->'~', 0x1d->'^]'."""
+    if b < 0x20:
+        return "^" + chr(b ^ 0x40)
+    if b == 0x7f:
+        return "^?"
+    return chr(b)
+
+
+def parse_escape(spec):
+    """'~' -> 0x7e, '^]' -> 0x1d, 'none' -> None. Raises ValueError otherwise."""
+    if spec is None:
+        return ord("~")
+    if spec.lower() == "none":
+        return None
+    if len(spec) == 2 and spec[0] == "^":
+        return ord(spec[1].upper()) ^ 0x40        # ^] -> 0x1d, ^A -> 0x01
+    if len(spec) == 1 and ord(spec) < 128:
+        return ord(spec)
+    raise ValueError("invalid --escape value: %r (use a single char, ^X, or 'none')" % spec)
+
+
+def split_remote(path):
+    """Map a Windows path to an (admin-share, relative-path) pair for SMB.
+
+    'C:\\Users\\me\\f.txt' -> ('C$', 'Users\\me\\f.txt').
+    """
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", path)
+    if not m:
+        raise ValueError(
+            "remote path must be absolute with a drive letter, "
+            "e.g. C:\\Users\\me\\file.txt")
+    return m.group(1).upper() + "$", m.group(2).replace("/", "\\")
+
+
 def enable_keepalive(conn):
     """Best-effort TCP keepalive so an idle reader notices a dead peer."""
     try:
@@ -291,7 +339,7 @@ def enable_keepalive(conn):
 
 class SmbShell(object):
     def __init__(self, target, username, password, domain, lmhash, nthash,
-                 port, command, keep, edit_path=None):
+                 port, command, keep, edit_path=None, escape=ord("~")):
         self.target = target
         self.username = username
         self.password = password
@@ -302,6 +350,7 @@ class SmbShell(object):
         self.command = command
         self.keep = keep
         self.edit_path = edit_path                         # local edit.exe to upload, or None
+        self.escape = escape                               # escape byte value, or None to disable
 
         token = rand_name(8)
         self.script_name = "cpt_%s.ps1" % token           # under C:\Windows\Temp
@@ -320,6 +369,15 @@ class SmbShell(object):
 
         self.stop = threading.Event()
         self.winch = threading.Event()
+
+        # ssh-style escape state (writer thread) + output serialization.
+        self.io_lock = threading.Lock()   # held around stdout writes / the local prompt
+        self._esc_pending = False         # saw the escape char at start of line
+        self._at_line_start = True        # next byte begins a fresh line
+        self._win = None                  # (conn, tid, fid) for the input pipe
+        self._stdin_fd = None
+        self._old_termios = None
+        self._interactive = False
 
     # -- connections -------------------------------------------------------
     def _connect(self, timeout=LOGIN_TIMEOUT):
@@ -472,14 +530,19 @@ class SmbShell(object):
                     break
                 if not data:
                     break
-                out.write(data)
-                out.flush()
+                # Serialize with the local command prompt so remote output never
+                # interleaves with it (see _command_prompt).
+                with self.io_lock:
+                    out.write(data)
+                    out.flush()
         finally:
             self.stop.set()
 
     def writer_loop(self, conn, tid, fid):
         """local stdin -> pty input (remote)."""
+        self._win = (conn, tid, fid)
         stdin_fd = sys.stdin.fileno()
+        escape_on = self.escape is not None and self._interactive
         try:
             while not self.stop.is_set():
                 r, _, _ = select.select([stdin_fd], [], [], 0.2)
@@ -488,12 +551,273 @@ class SmbShell(object):
                 data = os.read(stdin_fd, 4096)
                 if not data:
                     break
-                try:
-                    conn.writeFile(tid, fid, data)
-                except Exception:
-                    break
+                if escape_on:
+                    self._apply_escape(data)   # sends bytes itself; may open prompt/disconnect
+                    if self.stop.is_set():
+                        break
+                else:
+                    try:
+                        conn.writeFile(tid, fid, data)
+                    except Exception:
+                        break
         finally:
             self.stop.set()
+
+    # -- ssh-style escape + file transfer ----------------------------------
+    def _send_now(self, data):
+        if not data:
+            return
+        conn, tid, fid = self._win
+        try:
+            conn.writeFile(tid, fid, data)
+        except Exception:
+            self.stop.set()
+
+    def _apply_escape(self, data):
+        """Forward stdin to the pty, intercepting a line-initial escape char.
+
+        Mirrors ssh: the escape is only recognized as the first byte of a line.
+        `<esc>.` disconnects, `<esc>C` opens the smbshell> prompt, `<esc>?` shows
+        help, `<esc><esc>` sends one literal escape; any other byte after the
+        escape is passed through together with it.
+        """
+        esc = self.escape
+        out = bytearray()
+
+        def flush():
+            if out:
+                self._send_now(bytes(out))
+                del out[:]
+
+        for b in data:
+            if self._esc_pending:
+                self._esc_pending = False
+                if b == esc:                         # <esc><esc> -> literal escape
+                    out.append(esc)
+                    self._at_line_start = False
+                elif b == 0x2e:                      # '.' -> disconnect
+                    flush()
+                    log("\r\n[*] Escape '.' - closing session.")
+                    self.stop.set()
+                    return
+                elif b in (0x43, 0x63):              # 'C'/'c' -> command prompt
+                    flush()
+                    self._command_prompt()
+                    self._at_line_start = True
+                elif b == 0x3f:                      # '?' -> help
+                    flush()
+                    self._print_escape_help()
+                    self._at_line_start = True
+                else:                                # unrecognized: send esc + byte
+                    out.append(esc)
+                    out.append(b)
+                    self._at_line_start = b in (0x0d, 0x0a)
+            elif self._at_line_start and b == esc:
+                self._esc_pending = True             # hold; decide on next byte
+            else:
+                out.append(b)
+                self._at_line_start = b in (0x0d, 0x0a)
+        flush()
+
+    def _print_escape_help(self):
+        ec = escape_display(self.escape)
+        lines = [
+            "",
+            "Supported escape sequences (type at the start of a line):",
+            "  %s.   terminate the session" % ec,
+            "  %sC   open the smbshell> prompt (get/put file transfer)" % ec,
+            "  %s?   display this list" % ec,
+            "  %s%s   send a literal '%s'" % (ec, ec, ec),
+            "",
+        ]
+        with self.io_lock:
+            sys.stdout.write("\r\n" + "\r\n".join(lines) + "\r\n")
+            sys.stdout.flush()
+
+    def _pr(self, msg=""):
+        """Write one line to the local terminal with a CR+LF (we stay in raw mode,
+        where a bare '\\n' would not return the cursor to the left margin)."""
+        sys.stdout.buffer.write((msg + "\r\n").encode("utf-8", "replace"))
+        sys.stdout.buffer.flush()
+
+    def _read_line_raw(self, prompt):
+        """Read one input line while the terminal stays in raw mode.
+
+        We can't rely on cooked-mode line discipline here (the session keeps the
+        tty raw for the pty), so echo and editing are done by hand. Returns the
+        line, or None to leave the prompt (Ctrl-C / Ctrl-D / EOF).
+        """
+        fd = self._stdin_fd
+        sys.stdout.buffer.write(prompt.encode())
+        sys.stdout.buffer.flush()
+        buf = bytearray()
+        while True:
+            try:
+                ch = os.read(fd, 1)
+            except OSError:
+                return None
+            if not ch:                       # EOF
+                return None
+            b = ch[0]
+            if b in (0x0d, 0x0a):            # Enter
+                sys.stdout.buffer.write(b"\r\n")
+                sys.stdout.buffer.flush()
+                return buf.decode("utf-8", "replace")
+            if b == 0x03:                    # Ctrl-C -> cancel, leave prompt
+                sys.stdout.buffer.write(b"^C\r\n")
+                sys.stdout.buffer.flush()
+                return None
+            if b == 0x04:                    # Ctrl-D -> leave prompt if line empty
+                if not buf:
+                    sys.stdout.buffer.write(b"\r\n")
+                    sys.stdout.buffer.flush()
+                    return None
+                continue
+            if b in (0x7f, 0x08):            # Backspace / DEL
+                if buf:
+                    buf.pop()
+                    sys.stdout.buffer.write(b"\b \b")
+                    sys.stdout.buffer.flush()
+                continue
+            if b == 0x15:                    # Ctrl-U -> clear line
+                if buf:
+                    sys.stdout.buffer.write(b"\b \b" * len(buf))
+                    sys.stdout.buffer.flush()
+                    del buf[:]
+                continue
+            if b < 0x20:                     # ignore other control bytes
+                continue
+            buf.append(b)
+            sys.stdout.buffer.write(ch)      # echo the raw byte (UTF-8 safe)
+            sys.stdout.buffer.flush()
+
+    def _command_prompt(self):
+        """Local prompt for get/put. Stays in raw mode; Ctrl-C/Ctrl-D or an empty
+        line resumes the pty session."""
+        # Hold io_lock for the whole prompt so reader_loop can't print over it.
+        with self.io_lock:
+            self._pr()
+            self._pr("[*] Transfer prompt - 'help' for commands, "
+                     "empty line (or Ctrl-C) to resume.")
+            while True:
+                line = self._read_line_raw("smbshell> ")
+                if line is None:             # Ctrl-C / Ctrl-D / EOF -> resume
+                    break
+                line = line.strip()
+                if not line:                 # blank line -> resume
+                    break
+                if not self._run_transfer_cmd(line):
+                    break
+            self._pr()
+
+    def _run_transfer_cmd(self, line):
+        """Execute one prompt command. Returns False to resume the session."""
+        try:
+            parts = shlex.split(line)
+        except ValueError as e:
+            self._pr("[!] parse error: %s" % e)
+            return True
+        cmd = parts[0].lower()
+        args = parts[1:]
+        if cmd in ("get", "download"):
+            self._do_get(args)
+        elif cmd in ("put", "upload"):
+            self._do_put(args)
+        elif cmd in ("help", "?"):
+            self._pr("  get <remote> [local]   download a file from the target (admin shares)")
+            self._pr("  put <local> <remote>   upload a file to the target")
+            self._pr("  <empty line>           resume the shell")
+            self._pr("  exit                   close the whole session")
+            self._pr("  remote paths are absolute with a drive letter, e.g. C:\\Users\\me\\f.txt")
+        elif cmd in ("exit", "quit", "disconnect"):
+            self.stop.set()
+            return False
+        else:
+            self._pr("[!] unknown command: %s (try 'help')" % cmd)
+        return True
+
+    def _do_get(self, args):
+        if not args:
+            self._pr("usage: get <remote-path> [local-path]")
+            return
+        remote = args[0]
+        local = args[1] if len(args) > 1 else (
+            os.path.basename(remote.replace("\\", "/").rstrip("/")) or "download.bin")
+        try:
+            share, path = split_remote(remote)
+        except ValueError as e:
+            self._pr("[!] %s" % e)
+            return
+        try:
+            conn = self._connect()
+        except Exception as e:
+            self._pr("[!] connect failed: %s" % e)
+            return
+        count = {"n": 0}
+        t0 = time.time()
+        try:
+            with open(local, "wb") as f:
+                def cb(chunk):
+                    f.write(chunk)
+                    count["n"] += len(chunk)
+                conn.getFile(share, path, cb)
+            self._pr("[+] got %s -> %s  (%s in %.1fs)" % (
+                remote, local, human_bytes(count["n"]), time.time() - t0))
+        except Exception as e:
+            self._pr("[!] get failed: %s" % e)
+            if count["n"] == 0:
+                try:
+                    os.remove(local)
+                except OSError:
+                    pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _do_put(self, args):
+        if len(args) < 2:
+            self._pr("usage: put <local-path> <remote-path>")
+            return
+        local, remote = args[0], args[1]
+        if not os.path.isfile(local):
+            self._pr("[!] local file not found: %s" % local)
+            return
+        try:
+            share, path = split_remote(remote)
+        except ValueError as e:
+            self._pr("[!] %s" % e)
+            return
+        try:
+            data = open(local, "rb").read()
+        except OSError as e:
+            self._pr("[!] cannot read local file: %s" % e)
+            return
+        pos = {"i": 0}
+
+        def cb(size):
+            chunk = data[pos["i"]:pos["i"] + size]
+            pos["i"] += len(chunk)
+            return chunk
+
+        try:
+            conn = self._connect()
+        except Exception as e:
+            self._pr("[!] connect failed: %s" % e)
+            return
+        t0 = time.time()
+        try:
+            conn.putFile(share, path, cb)
+            self._pr("[+] put %s -> %s  (%s in %.1fs)" % (
+                local, remote, human_bytes(len(data)), time.time() - t0))
+        except Exception as e:
+            self._pr("[!] put failed: %s (does the remote directory exist?)" % e)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def resize_loop(self, conn, tid, fid):
         """On SIGWINCH, send the new terminal size to the pty (ResizePseudoConsole)."""
@@ -545,7 +869,11 @@ class SmbShell(object):
         conn_in = self._connect()
         conn_ctl = self._connect()
 
-        log("[*] Attaching to ConPTY (%dx%d) ... type 'exit' to quit." % (cols, rows))
+        hint = "type 'exit' to quit"
+        if self.escape is not None and sys.stdin.isatty():
+            ec = escape_display(self.escape)
+            hint += "; '%sC' for file transfer, '%s?' for escapes" % (ec, ec)
+        log("[*] Attaching to ConPTY (%dx%d) ... %s." % (cols, rows, hint))
         tid_out, fid_out = self.open_pipe(conn_out, self.pipe_out, for_read=True)
         tid_in, fid_in = self.open_pipe(conn_in, self.pipe_in, for_read=False)
         tid_ctl, fid_ctl = self.open_pipe(conn_ctl, self.pipe_ctl, for_read=False)
@@ -561,6 +889,10 @@ class SmbShell(object):
                 prev_winch = signal.signal(signal.SIGWINCH, lambda *_: self.winch.set())
             except (ValueError, OSError):
                 prev_winch = None  # not on main thread / unsupported
+        # Share terminal state with the escape/transfer prompt (see _command_prompt).
+        self._stdin_fd = stdin_fd
+        self._old_termios = old
+        self._interactive = interactive
 
         rt = threading.Thread(target=self.reader_loop, args=(conn_out, tid_out, fid_out), daemon=True)
         rt.start()
@@ -617,6 +949,11 @@ def parse_args(argv):
     p.add_argument("--edit", metavar="EDIT_EXE",
                    help="local path to Microsoft Edit (edit.exe) to upload; makes the "
                         "'edit' command available in the remote shell, removed on exit")
+    p.add_argument("--escape", default="~", metavar="CHAR",
+                   help="escape character for the in-session transfer prompt, recognized "
+                        "at the start of a line (ssh-style): '<esc>C' opens get/put, "
+                        "'<esc>.' disconnects, '<esc>?' lists them. Use ^X for a control "
+                        "char (e.g. ^]) or 'none' to disable. Default: ~")
     p.add_argument("--keep", action="store_true", help="do not delete payload/service on exit")
     args = p.parse_args(argv)
     if args.command is None:
@@ -640,13 +977,19 @@ def main():
         log("[!] --edit: file not found: %s" % args.edit)
         sys.exit(1)
 
+    try:
+        escape = parse_escape(args.escape)
+    except ValueError as e:
+        log("[!] %s" % e)
+        sys.exit(1)
+
     # Keep Ctrl-C flowing to the remote pty (raw mode) rather than killing us.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
     shell = SmbShell(
         target=args.server, username=args.username, password=args.password,
         domain=args.domain, lmhash=lmhash, nthash=nthash, port=args.port,
-        command=args.command, keep=args.keep, edit_path=args.edit,
+        command=args.command, keep=args.keep, edit_path=args.edit, escape=escape,
     )
     try:
         shell.run()

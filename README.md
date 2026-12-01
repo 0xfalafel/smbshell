@@ -10,6 +10,7 @@ Console (ConPTY)** on the target and relays its raw byte stream, so you get:
 - full ANSI colour and cursor control, full-screen TUIs
 - **live window resize** (`SIGWINCH` → `ResizePseudoConsole`)
 - nested interactive programs (`powershell`, `wsl`, etc.)
+- **in-session file transfer** over the same SMB session (ssh-style `~C` → `get`/`put`)
 
 all without opening any extra port or needing a return path to your host — ideal
 when the target is only reachable on 445.
@@ -33,7 +34,41 @@ smbshell.py SERVER -u USER -p PASSWORD [options]
 | `-c, --command`  | process to run in the pty (default `powershell.exe`) |
 | `--cmd`          | spawn `cmd.exe` instead of the default `powershell.exe` |
 | `--edit EDIT_EXE`| upload a local [Microsoft Edit](https://github.com/microsoft/edit) `edit.exe` and put it on `PATH`, so `edit` works in the remote shell (removed on exit) |
+| `--escape CHAR`  | escape character for the in-session transfer prompt (default `~`; `^X` for a control char, `none` to disable) |
 | `--keep`         | leave the payload + service on the target (debugging) |
+
+### File transfer (ssh-style escape)
+
+The session forwards your keystrokes raw to the remote pty, so transfers are
+driven by an **ssh-style escape** recognised only at the **start of a line**
+(so it won't disturb normal typing or full-screen TUIs):
+
+| sequence | action |
+|----------|--------|
+| `~C` | open the local `smbshell>` prompt (`get` / `put`) |
+| `~.` | disconnect |
+| `~?` | list the escapes |
+| `~~` | send a literal `~` at the start of a line |
+
+At the `smbshell>` prompt:
+
+```
+~C
+[*] Transfer prompt - 'help' for commands, empty line (or Ctrl-C) to resume.
+smbshell> get C:\Windows\Temp\report.txt ./report.txt
+[+] got C:\Windows\Temp\report.txt -> ./report.txt  (2.3 MB in 0.4s)
+smbshell> put ./tool.exe C:\Windows\Temp\tool.exe
+[+] put ./tool.exe -> C:\Windows\Temp\tool.exe  (811.0 KB in 0.2s)
+smbshell>            # empty line, Ctrl-C or Ctrl-D resumes the shell
+```
+
+- `get <remote> [local]` downloads; `put <local> <remote>` uploads.
+- The prompt runs with the terminal still in raw mode and does its own line
+  editing (Backspace, Ctrl-U to clear, Ctrl-C/Ctrl-D to leave).
+- Remote paths are absolute with a drive letter (`C:\...`); they go over the
+  **admin shares** (`C$`), so they run with **your** credentials, independent of
+  whatever account the shell process runs as.
+- Transfers use a fresh SMB connection and don't disturb the live session.
 
 ### Examples
 
@@ -46,6 +81,9 @@ smbshell.py 192.168.56.106 -u olivier -p betterpassword --cmd
 
 # bundle Microsoft Edit so the `edit` command is available on the target
 smbshell.py 192.168.56.106 -u olivier -p betterpassword --edit ./edit.exe
+
+# use ^] as the transfer-prompt escape instead of ~ (or 'none' to disable)
+smbshell.py 192.168.56.106 -u olivier -p betterpassword --escape '^]'
 
 # pass-the-hash against a domain host
 smbshell.py dc01.lab.local -u Administrator -d LAB -H :fc525c9683e8fe067095ba2ddc971889
