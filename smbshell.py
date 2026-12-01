@@ -32,6 +32,7 @@ For authorized security testing / administration only.
 """
 
 import argparse
+import glob
 import os
 import random
 import re
@@ -1260,8 +1261,8 @@ class SmbShell(object):
         elif cmd in ("help", "?"):
             self._pr("  get <remote> [local]   download to the local current folder (keeps the name)")
             self._pr("  put <local> [remote]   upload (to the remote dir below if no path given)")
-            self._pr("  ls [remote]            list a remote dir (the remote dir below by default)")
-            self._pr("  lls [local]            list a local dir (the local dir by default)")
+            self._pr("  ls [remote|glob]       list a remote dir, or files matching a glob (e.g. ls *.txt)")
+            self._pr("  lls [local|glob]       list a local dir, or files matching a glob (e.g. lls *.txt)")
             self._pr("  cd [dir] / pwd         show or change the remote dir (base for relative paths)")
             self._pr("  lcd [dir] / lpwd       show or change the local dir")
             self._pr("  exit / <empty line>    leave this prompt, back to the shell")
@@ -1374,13 +1375,29 @@ class SmbShell(object):
             self._pr("  %5s  %12s  %s" % ("", human_bytes(size), name))
 
     def _do_ls(self, args):
-        target = self._resolve_remote(args[0]) if args else self.rcwd
-        try:
-            share, path = split_remote(target)
-        except ValueError as e:
-            self._pr("[!] %s" % e)
-            return
-        pattern = (path.rstrip("\\") + "\\*") if path else "*"
+        arg = args[0].replace("/", "\\") if args else None
+        # A trailing glob (e.g. `ls *.txt` or `ls C:\dir\*.log`) is passed to the
+        # SMB server as a native search wildcard rather than listing a directory.
+        if arg is not None and glob.has_magic(arg.rsplit("\\", 1)[-1]):
+            idx = arg.rfind("\\")
+            dirpart, globpart = (arg[:idx], arg[idx + 1:]) if idx != -1 else ("", arg)
+            if re.match(r"^[A-Za-z]:$", dirpart):
+                dirpart += "\\"  # keep a drive root like 'C:' rooted
+            target = self._resolve_remote(dirpart) if dirpart else self.rcwd
+            try:
+                share, path = split_remote(target)
+            except ValueError as e:
+                self._pr("[!] %s" % e)
+                return
+            pattern = (path.rstrip("\\") + "\\" + globpart) if path else globpart
+        else:
+            target = self._resolve_remote(arg) if arg else self.rcwd
+            try:
+                share, path = split_remote(target)
+            except ValueError as e:
+                self._pr("[!] %s" % e)
+                return
+            pattern = (path.rstrip("\\") + "\\*") if path else "*"
         try:
             conn = self._connect()
         except Exception as e:
@@ -1408,15 +1425,22 @@ class SmbShell(object):
         self._print_listing(target, dirs, files)
 
     def _do_lls(self, args):
-        d = os.path.expanduser(args[0]) if args else "."
-        try:
-            names = os.listdir(d)
-        except OSError as e:
-            self._pr("[!] lls failed: %s" % e)
-            return
+        arg = os.path.expanduser(args[0]) if args else "."
+        if glob.has_magic(arg):
+            # A glob pattern (e.g. `lls *.txt`): list only matching entries.
+            matches = glob.glob(arg)
+            header = os.path.abspath(os.path.dirname(arg) or ".")
+            entries = [(os.path.basename(m), m) for m in matches]
+        else:
+            try:
+                names = os.listdir(arg)
+            except OSError as e:
+                self._pr("[!] lls failed: %s" % e)
+                return
+            header = os.path.abspath(arg)
+            entries = [(name, os.path.join(arg, name)) for name in names]
         dirs, files = [], []
-        for name in names:
-            full = os.path.join(d, name)
+        for name, full in entries:
             if os.path.isdir(full):
                 dirs.append(name)
             else:
@@ -1424,7 +1448,7 @@ class SmbShell(object):
                     files.append((name, os.path.getsize(full)))
                 except OSError:
                     files.append((name, 0))
-        self._print_listing(os.path.abspath(d), dirs, files)
+        self._print_listing(header, dirs, files)
 
     def resize_loop(self, conn, tid, fid):
         """On SIGWINCH, send the new terminal size to the pty (ResizePseudoConsole)."""
