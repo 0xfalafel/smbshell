@@ -21,8 +21,8 @@ Usage:
     smbshell.py SERVER -u USER -p PASSWORD [options]
 
 Examples:
-    smbshell.py 192.168.56.106 -u olivier -p betterpassword
-    smbshell.py 192.168.56.106 -u olivier -p betterpassword -c powershell.exe
+    smbshell.py 192.168.56.106 -u olivier -p betterpassword              # powershell.exe
+    smbshell.py 192.168.56.106 -u olivier -p betterpassword --cmd        # cmd.exe
     smbshell.py dc01.lab.local -u admin -d LAB -H :<nthash>
 
 For authorized security testing / administration only.
@@ -566,10 +566,17 @@ def parse_args(argv):
     p.add_argument("-d", "--domain", default="", help="domain (default: workgroup)")
     p.add_argument("-H", "--hashes", metavar="LM:NT", help="NTLM hashes, format LM:NT (or :NT)")
     p.add_argument("-P", "--port", type=int, default=445, help="SMB port (default 445)")
-    p.add_argument("-c", "--command", default="cmd.exe",
-                   help="process to spawn in the pty (default cmd.exe; try powershell.exe)")
+    p.add_argument("-c", "--command", default=None,
+                   help="process to spawn in the pty (default powershell.exe)")
+    p.add_argument("--cmd", action="store_true",
+                   help="spawn cmd.exe instead of the default powershell.exe")
     p.add_argument("--keep", action="store_true", help="do not delete payload/service on exit")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.command is None:
+        args.command = "cmd.exe" if args.cmd else "powershell.exe"
+    elif args.cmd:
+        p.error("argument --cmd: not allowed with -c/--command")
+    return args
 
 
 def main():
