@@ -10,7 +10,7 @@
     pipes:  <out> pty->client,  <in> client->pty,  <ctl> resize events.
 
     Usage:
-        powershell -ep bypass -nop -f Invoke-ConPtyPipeShell.ps1 <out> <in> <ctl> <rows> <cols> [cmd]
+        powershell -ep bypass -nop -f Invoke-ConPtyPipeShell.ps1 [-EditDir <dir>] <out> <in> <ctl> <rows> <cols> [cmd]
 #>
 
 param(
@@ -19,9 +19,14 @@ param(
     [Parameter(Mandatory=$true)][string]$PipeCtl,
     [int]$Rows = 24,
     [int]$Cols = 80,
-    [string]$Command = "cmd.exe"
+    [string]$Command = "cmd.exe",
+    [string]$EditDir = ""
 )
 $ErrorActionPreference = "Stop"
+# Prepend an upload dir to PATH so a bundled tool (e.g. edit.exe) is callable by
+# name. CreateProcess below inherits this process's environment, so the spawned
+# shell sees the change.
+if ($EditDir -ne "") { $env:Path = $EditDir + ";" + $env:Path }
 $source = @"
 using System;
 using System.IO;

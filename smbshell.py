@@ -23,6 +23,7 @@ Usage:
 Examples:
     smbshell.py 192.168.56.106 -u olivier -p betterpassword              # powershell.exe
     smbshell.py 192.168.56.106 -u olivier -p betterpassword --cmd        # cmd.exe
+    smbshell.py 192.168.56.106 -u olivier -p betterpassword --edit ./edit.exe
     smbshell.py dc01.lab.local -u admin -d LAB -H :<nthash>
 
 For authorized security testing / administration only.
@@ -70,9 +71,14 @@ PAYLOAD_PS1 = r'''param(
     [Parameter(Mandatory=$true)][string]$PipeCtl,
     [int]$Rows = 24,
     [int]$Cols = 80,
-    [string]$Command = "cmd.exe"
+    [string]$Command = "cmd.exe",
+    [string]$EditDir = ""
 )
 $ErrorActionPreference = "Stop"
+# Prepend an upload dir to PATH so a bundled tool (e.g. edit.exe) is callable by
+# name. CreateProcess below inherits this process's environment, so the spawned
+# shell sees the change.
+if ($EditDir -ne "") { $env:Path = $EditDir + ";" + $env:Path }
 $source = @"
 using System;
 using System.IO;
@@ -285,7 +291,7 @@ def enable_keepalive(conn):
 
 class SmbShell(object):
     def __init__(self, target, username, password, domain, lmhash, nthash,
-                 port, command, keep):
+                 port, command, keep, edit_path=None):
         self.target = target
         self.username = username
         self.password = password
@@ -295,6 +301,7 @@ class SmbShell(object):
         self.port = port
         self.command = command
         self.keep = keep
+        self.edit_path = edit_path                         # local edit.exe to upload, or None
 
         token = rand_name(8)
         self.script_name = "cpt_%s.ps1" % token           # under C:\Windows\Temp
@@ -303,6 +310,13 @@ class SmbShell(object):
         self.pipe_in = "cpin_%s" % token                   # client -> server (keystrokes)
         self.pipe_ctl = "cpctl_%s" % token                 # client -> server (resize)
         self.service_name = "cpt_%s" % token
+
+        # Per-session dir on the target holding bundled tools (edit.exe). Kept a
+        # separate dir so edit.exe keeps its real name (callable as `edit`) while
+        # the token still avoids collisions between concurrent sessions.
+        self.tool_dir_remote = r"Temp\cpt_%s" % token      # relative to ADMIN$
+        self.edit_remote_path = self.tool_dir_remote + r"\edit.exe"
+        self.tool_dir_win = r"C:\Windows\Temp\cpt_%s" % token
 
         self.stop = threading.Event()
         self.winch = threading.Event()
@@ -326,14 +340,35 @@ class SmbShell(object):
         conn.putFile("ADMIN$", self.script_remote_path, cb)
         log("[+] Uploaded payload -> C:\\Windows\\%s (%d bytes)" % (self.script_remote_path, len(data)))
 
+    def upload_edit(self, conn):
+        with open(self.edit_path, "rb") as f:
+            data = f.read()
+        try:
+            conn.createDirectory("ADMIN$", self.tool_dir_remote)
+        except Exception:
+            pass  # directory may already exist (e.g. --keep from a prior run)
+        pos = {"i": 0}
+
+        def cb(size):
+            chunk = data[pos["i"]:pos["i"] + size]
+            pos["i"] += len(chunk)
+            return chunk
+
+        conn.putFile("ADMIN$", self.edit_remote_path, cb)
+        log("[+] Uploaded edit.exe -> %s\\edit.exe (%d bytes); 'edit' is on PATH" % (
+            self.tool_dir_win, len(data)))
+
     def _bin_path(self, rows, cols):
         # NB: powershell.exe launched *directly* as a SCM service image fails to
         # initialise in session 0; wrapping in `cmd.exe /c` is required (same
         # reason psexec-style tools do it).
         script = r"C:\Windows\Temp\%s" % self.script_name
-        inner = ('%s -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File %s '
-                 '%s %s %s %d %d %s') % (POWERSHELL, script, self.pipe_out, self.pipe_in,
-                                         self.pipe_ctl, rows, cols, self.command)
+        # -EditDir (named) is consumed first; the rest bind positionally. The dir
+        # has no spaces, so it needs no quoting inside the cmd /c "..." wrapper.
+        editarg = (" -EditDir %s" % self.tool_dir_win) if self.edit_path else ""
+        inner = ('%s -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File %s%s '
+                 '%s %s %s %d %d %s') % (POWERSHELL, script, editarg, self.pipe_out,
+                                         self.pipe_in, self.pipe_ctl, rows, cols, self.command)
         return r'%s /c "%s"' % (COMSPEC, inner)
 
     def start_service(self, rows, cols):
@@ -391,6 +426,13 @@ class SmbShell(object):
                 log("[+] Payload file removed")
             except Exception as e:
                 log("[!] Could not delete payload file: %s" % e)
+            if self.edit_path:
+                try:
+                    c.deleteFile("ADMIN$", self.edit_remote_path)
+                    c.deleteDirectory("ADMIN$", self.tool_dir_remote)
+                    log("[+] edit.exe removed")
+                except Exception as e:
+                    log("[!] Could not delete edit.exe: %s" % e)
             c.close()
         except Exception as e:
             log("[!] Cleanup error: %s" % e)
@@ -489,6 +531,8 @@ class SmbShell(object):
         log("[+] Authenticated to %s as %s\\%s (%s)" % (
             self.target, self.domain or ".", self.username, ctrl.getServerOS()))
         self.upload_payload(ctrl)
+        if self.edit_path:
+            self.upload_edit(ctrl)
         ctrl.close()  # delivery only; everything else uses dedicated connections
 
         svc_conn = self.start_service(rows, cols)
@@ -570,6 +614,9 @@ def parse_args(argv):
                    help="process to spawn in the pty (default powershell.exe)")
     p.add_argument("--cmd", action="store_true",
                    help="spawn cmd.exe instead of the default powershell.exe")
+    p.add_argument("--edit", metavar="EDIT_EXE",
+                   help="local path to Microsoft Edit (edit.exe) to upload; makes the "
+                        "'edit' command available in the remote shell, removed on exit")
     p.add_argument("--keep", action="store_true", help="do not delete payload/service on exit")
     args = p.parse_args(argv)
     if args.command is None:
@@ -589,13 +636,17 @@ def main():
             nthash = args.hashes
         lmhash = lmhash or ""
 
+    if args.edit and not os.path.isfile(args.edit):
+        log("[!] --edit: file not found: %s" % args.edit)
+        sys.exit(1)
+
     # Keep Ctrl-C flowing to the remote pty (raw mode) rather than killing us.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
     shell = SmbShell(
         target=args.server, username=args.username, password=args.password,
         domain=args.domain, lmhash=lmhash, nthash=nthash, port=args.port,
-        command=args.command, keep=args.keep,
+        command=args.command, keep=args.keep, edit_path=args.edit,
     )
     try:
         shell.run()

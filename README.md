@@ -32,6 +32,7 @@ smbshell.py SERVER -u USER -p PASSWORD [options]
 | `-P, --port`     | SMB port (default 445) |
 | `-c, --command`  | process to run in the pty (default `powershell.exe`) |
 | `--cmd`          | spawn `cmd.exe` instead of the default `powershell.exe` |
+| `--edit EDIT_EXE`| upload a local [Microsoft Edit](https://github.com/microsoft/edit) `edit.exe` and put it on `PATH`, so `edit` works in the remote shell (removed on exit) |
 | `--keep`         | leave the payload + service on the target (debugging) |
 
 ### Examples
@@ -42,6 +43,9 @@ smbshell.py 192.168.56.106 -u olivier -p betterpassword
 
 # interactive cmd.exe instead
 smbshell.py 192.168.56.106 -u olivier -p betterpassword --cmd
+
+# bundle Microsoft Edit so the `edit` command is available on the target
+smbshell.py 192.168.56.106 -u olivier -p betterpassword --edit ./edit.exe
 
 # pass-the-hash against a domain host
 smbshell.py dc01.lab.local -u Administrator -d LAB -H :fc525c9683e8fe067095ba2ddc971889
@@ -98,6 +102,13 @@ your terminal and removes everything it created.
 - The reader connection uses a long socket timeout + TCP keepalive so an idle
   prompt doesn't drop the session; a dead peer is still detected via a
   pipe-closed response or TCP reset.
+- `--edit` takes the **operator-side** path to an `edit.exe` you already have
+  (grab a release from [microsoft/edit](https://github.com/microsoft/edit) and
+  extract the `.exe` from the zip). It's uploaded to a per-session
+  `C:\Windows\Temp\cpt_<token>\` dir that is prepended to the shell's `PATH`, so
+  `edit` works in both cmd and PowerShell, and both the file and the dir are
+  deleted on exit (left in place with `--keep`). The architecture of `edit.exe`
+  is up to you — ship an `x64` build for a 64-bit target.
 - OPSEC: this is a noisy, lab-grade tool — it writes a `.ps1` to `C:\Windows\Temp`
   and creates a service (Event ID 7045). The payload is not obfuscated and the
   named pipes are granted a permissive DACL. Intended for **authorized** testing,
