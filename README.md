@@ -1,0 +1,109 @@
+# smbshell.py — a fully-interactive ConPTY shell over SMB
+
+A psexec-style remote shell that gives you a **fully interactive terminal** on a
+Windows target, tunnelled entirely over SMB (port 445). Where classic `psexec`
+pipes line-buffered stdin/stdout, `smbshell.py` spawns a **Windows Pseudo
+Console (ConPTY)** on the target and relays its raw byte stream, so you get:
+
+- arrow keys, history, tab-completion (cmd + PowerShell PSReadLine)
+- `Ctrl-C` / signals delivered to the remote process
+- full ANSI colour and cursor control, full-screen TUIs
+- **live window resize** (`SIGWINCH` → `ResizePseudoConsole`)
+- nested interactive programs (`powershell`, `wsl`, etc.)
+
+all without opening any extra port or needing a return path to your host — ideal
+when the target is only reachable on 445.
+
+> Inspired by antonioCoco's **ConPtyShell**, re-worked to use an SMB named-pipe
+> transport instead of a TCP socket.
+
+## Usage
+
+```
+smbshell.py SERVER -u USER -p PASSWORD [options]
+```
+
+| option | meaning |
+|--------|---------|
+| `-u, --username` | account to authenticate as (**must be a local admin**) |
+| `-p, --password` | password |
+| `-d, --domain`   | domain (default: workgroup / local) |
+| `-H, --hashes LM:NT` | pass-the-hash instead of a password (`:NT` is fine) |
+| `-P, --port`     | SMB port (default 445) |
+| `-c, --command`  | process to run in the pty (default `cmd.exe`; try `powershell.exe`) |
+| `--keep`         | leave the payload + service on the target (debugging) |
+
+### Examples
+
+```bash
+# interactive SYSTEM cmd.exe
+smbshell.py 192.168.56.106 -u olivier -p betterpassword
+
+# interactive PowerShell (with PSReadLine syntax highlighting)
+smbshell.py 192.168.56.106 -u olivier -p betterpassword -c powershell.exe
+
+# pass-the-hash against a domain host
+smbshell.py dc01.lab.local -u Administrator -d LAB -H :fc525c9683e8fe067095ba2ddc971889
+```
+
+Type `exit` (or quit the remote process) to end the session; the tool restores
+your terminal and removes everything it created.
+
+## How it works
+
+```
+    operator (Linux)                         target (Windows, SMB/445)
+ ┌───────────────────┐                     ┌────────────────────────────────┐
+ │ raw local terminal│                     │  Windows service (transient)   │
+ │   stdin  ─────────┼──  \pipe\cpin_*  ──▶│   cmd /c powershell -File x.ps1 │
+ │   stdout ◀────────┼──  \pipe\cpout_* ───│     │                          │
+ │   SIGWINCH ───────┼──  \pipe\cpctl_* ──▶│     ▼                          │
+ └───────────────────┘                     │  ConPTY (CreatePseudoConsole)  │
+                                           │     │  ⇅ pipes                  │
+                                           │  cmd.exe / powershell.exe      │
+                                           └────────────────────────────────┘
+```
+
+1. **Authenticate** to the target over SMB (impacket).
+2. **Deliver** the ConPTY payload (`Invoke-ConPtyPipeShell.ps1`) to
+   `C:\Windows\Temp` via the `ADMIN$` share.
+3. **Launch** it psexec-style by creating and starting a transient Windows
+   service (`cmd.exe /c powershell -File ...`). It runs as `NT AUTHORITY\SYSTEM`.
+4. The payload `Add-Type`s a small C# class that calls the real ConPTY API
+   (`CreatePseudoConsole` / `ResizePseudoConsole`), spawns the shell attached to
+   the pseudo console, and exposes the pty over three named pipes:
+   - `cpout_*` — pty output → operator
+   - `cpin_*`  — operator keystrokes → pty input
+   - `cpctl_*` — `"<cols> <rows>"` resize messages → `ResizePseudoConsole`
+5. The client opens each pipe over SMB (one dedicated connection per pipe, since
+   impacket isn't safe for concurrent blocking calls on one socket), puts the
+   local terminal in raw mode, and relays bytes both ways.
+6. On exit it stops/deletes the service and deletes the payload file.
+
+## Requirements
+
+- **Operator:** Python 3 + `impacket` (`apt install python3-impacket` or
+  `pip install impacket`).
+- **Credentials:** a **local administrator** on the target (needed to write
+  `ADMIN$` and create a service).
+- **Target:** Windows 10 1809 / Server 2019 or newer (ConPTY API), reachable on
+  SMB/445, with the `ADMIN$` share enabled. .NET Framework (in-box) is used to
+  compile the payload via `Add-Type`.
+
+## Notes & limitations
+
+- The payload is launched with `cmd.exe /c` deliberately: `powershell.exe` run
+  *directly* as a service image fails to initialise in session 0.
+- The reader connection uses a long socket timeout + TCP keepalive so an idle
+  prompt doesn't drop the session; a dead peer is still detected via a
+  pipe-closed response or TCP reset.
+- OPSEC: this is a noisy, lab-grade tool — it writes a `.ps1` to `C:\Windows\Temp`
+  and creates a service (Event ID 7045). The payload is not obfuscated and the
+  named pipes are granted a permissive DACL. Intended for **authorized** testing,
+  CTFs, and administration only.
+
+## Files
+
+- `smbshell.py` — the client (self-contained; embeds the payload).
+- `payload/Invoke-ConPtyPipeShell.ps1` — readable standalone copy of the
+  server-side ConPTY payload (kept in sync with the embedded copy).
