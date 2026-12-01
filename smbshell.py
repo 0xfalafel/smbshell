@@ -256,6 +256,11 @@ Add-Type -TypeDefinition $source -Language CSharp -ReferencedAssemblies System.C
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 COMSPEC = r"C:\Windows\System32\cmd.exe"
 
+# Every on-target artifact (payload .ps1, tool dir, service) is named
+# <ARTIFACT_PREFIX><token>. A single prefix lets --cleanup find and remove
+# leftovers from crashed or --keep sessions whose random token we no longer know.
+ARTIFACT_PREFIX = "cpt_"
+
 # The reader connection issues a blocking SMB read that only returns when the
 # pty produces output; an interactive shell can sit idle at a prompt for a long
 # time, so its socket must not time out. A dead peer is still detected promptly
@@ -361,19 +366,20 @@ class SmbShell(object):
         self.escape = escape                               # escape byte value, or None to disable
 
         token = rand_name(8)
-        self.script_name = "cpt_%s.ps1" % token           # under C:\Windows\Temp
+        base = ARTIFACT_PREFIX + token                     # cpt_<token>
+        self.script_name = base + ".ps1"                   # under C:\Windows\Temp
         self.script_remote_path = r"Temp\%s" % self.script_name   # relative to ADMIN$
         self.pipe_out = "cpout_%s" % token                 # server -> client (pty output)
         self.pipe_in = "cpin_%s" % token                   # client -> server (keystrokes)
         self.pipe_ctl = "cpctl_%s" % token                 # client -> server (resize)
-        self.service_name = "cpt_%s" % token
+        self.service_name = base
 
         # Per-session dir on the target holding bundled tools (edit.exe). Kept a
         # separate dir so edit.exe keeps its real name (callable as `edit`) while
         # the token still avoids collisions between concurrent sessions.
-        self.tool_dir_remote = r"Temp\cpt_%s" % token      # relative to ADMIN$
+        self.tool_dir_remote = r"Temp\%s" % base           # relative to ADMIN$
         self.edit_remote_path = self.tool_dir_remote + r"\edit.exe"
-        self.tool_dir_win = r"C:\Windows\Temp\cpt_%s" % token
+        self.tool_dir_win = r"C:\Windows\Temp\%s" % base
 
         self.stop = threading.Event()
         self.winch = threading.Event()
@@ -518,6 +524,123 @@ class SmbShell(object):
             c.close()
         except Exception as e:
             log("[!] Cleanup error: %s" % e)
+
+    # -- sweep leftovers (--cleanup) ---------------------------------------
+    def cleanup_leftovers(self):
+        """Remove on-target artifacts this tool leaves behind - the payload
+        .ps1, the per-session tool dir, and the service - including those from
+        crashed or --keep sessions whose random token we no longer know. Matches
+        everything named <ARTIFACT_PREFIX>* under C:\\Windows\\Temp and in the
+        service database. Does not spawn a shell. Returns the count removed."""
+        removed = 0
+        try:
+            c = self._connect()
+        except Exception as e:
+            log("[!] Could not connect: %s" % e)
+            return 0
+        log("[+] Authenticated to %s as %s\\%s (%s)" % (
+            self.target, self.domain or ".", self.username, c.getServerOS()))
+
+        # 1) Files and tool dirs under C:\Windows\Temp (served as ADMIN$\Temp).
+        try:
+            entries = c.listPath("ADMIN$", r"Temp\%s*" % ARTIFACT_PREFIX)
+        except Exception as e:
+            entries = []
+            log("[!] Could not list C:\\Windows\\Temp: %s" % e)
+        for e in entries:
+            name = e.get_longname()
+            if name in (".", ".."):
+                continue
+            rel = r"Temp\%s" % name
+            try:
+                if e.is_directory():
+                    removed += self._rmtree_admin(c, rel)
+                else:
+                    c.deleteFile("ADMIN$", rel)
+                    removed += 1
+                    log("[+] Removed C:\\Windows\\%s" % rel)
+            except Exception as ex:
+                log("[!] Could not remove C:\\Windows\\%s: %s" % (rel, ex))
+
+        # 2) Leftover services.
+        removed += self._delete_services_by_prefix(c)
+
+        try:
+            c.close()
+        except Exception:
+            pass
+        if removed:
+            log("[*] Cleanup complete: %d item(s) removed." % removed)
+        else:
+            log("[*] Nothing to clean up (no %s* artifacts found)." % ARTIFACT_PREFIX)
+        return removed
+
+    def _rmtree_admin(self, c, rel_dir):
+        """Delete a directory under ADMIN$ and everything inside it. Returns the
+        number of entries removed (files + the dir itself)."""
+        n = 0
+        try:
+            children = c.listPath("ADMIN$", rel_dir + r"\*")
+        except Exception as ex:
+            children = []
+            log("[!] Could not list C:\\Windows\\%s: %s" % (rel_dir, ex))
+        for e in children:
+            name = e.get_longname()
+            if name in (".", ".."):
+                continue
+            child = rel_dir + "\\" + name
+            try:
+                if e.is_directory():
+                    n += self._rmtree_admin(c, child)
+                else:
+                    c.deleteFile("ADMIN$", child)
+                    n += 1
+            except Exception as ex:
+                log("[!] Could not remove C:\\Windows\\%s: %s" % (child, ex))
+        try:
+            c.deleteDirectory("ADMIN$", rel_dir)
+            n += 1
+            log("[+] Removed C:\\Windows\\%s\\" % rel_dir)
+        except Exception as ex:
+            log("[!] Could not remove dir C:\\Windows\\%s: %s" % (rel_dir, ex))
+        return n
+
+    def _delete_services_by_prefix(self, c):
+        """Stop and delete every service named <ARTIFACT_PREFIX>*. Returns the
+        number deleted."""
+        n = 0
+        try:
+            rpc = transport.SMBTransport(self.target, self.port, r'\svcctl', smb_connection=c)
+            dce = rpc.get_dce_rpc()
+            dce.connect()
+            dce.bind(scmr.MSRPC_UUID_SCMR)
+            scm = scmr.hROpenSCManagerW(dce)['lpScHandle']
+        except Exception as e:
+            log("[!] Could not open the service manager: %s" % e)
+            return 0
+        try:
+            # SERVICE_STATE_ALL: a leftover service is usually stopped/inactive.
+            services = scmr.hREnumServicesStatusW(
+                dce, scm, dwServiceState=scmr.SERVICE_STATE_ALL)
+        except Exception as e:
+            log("[!] Could not enumerate services: %s" % e)
+            return 0
+        for svc in services:
+            name = svc['lpServiceName'].rstrip('\x00')
+            if not name.startswith(ARTIFACT_PREFIX):
+                continue
+            try:
+                h = scmr.hROpenServiceW(dce, scm, name + '\x00')['lpServiceHandle']
+                try:
+                    scmr.hRControlService(dce, h, scmr.SERVICE_CONTROL_STOP)
+                except Exception:
+                    pass  # not running; delete anyway
+                scmr.hRDeleteService(dce, h)
+                n += 1
+                log("[+] Deleted service '%s'" % name)
+            except Exception as ex:
+                log("[!] Could not delete service '%s': %s" % (name, ex))
+        return n
 
     # -- pipe plumbing -----------------------------------------------------
     def open_pipe(self, conn, pipe_name, for_read, attempts=60):
@@ -1448,6 +1571,10 @@ def parse_args(argv):
                         "'<esc>.' disconnects, '<esc>?' lists them. Use ^X for a control "
                         "char (e.g. ^]) or 'none' to disable. Default: ~")
     p.add_argument("--keep", action="store_true", help="do not delete payload/service on exit")
+    p.add_argument("--cleanup", action="store_true",
+                   help="connect and remove any leftover artifacts from previous "
+                        "sessions (payload .ps1, tool dirs and services named %s*) "
+                        "under C:\\Windows\\Temp, then exit without spawning a shell" % ARTIFACT_PREFIX)
     args = p.parse_args(argv)
     if args.command is None:
         args.command = "cmd.exe" if args.cmd else "powershell.exe"
@@ -1476,14 +1603,24 @@ def main():
         log("[!] %s" % e)
         sys.exit(1)
 
-    # Keep Ctrl-C flowing to the remote pty (raw mode) rather than killing us.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-
     shell = SmbShell(
         target=args.server, username=args.username, password=args.password,
         domain=args.domain, lmhash=lmhash, nthash=nthash, port=args.port,
         command=args.command, keep=args.keep, edit_path=args.edit, escape=escape,
     )
+
+    if args.cleanup:
+        # Sweep leftovers and exit; no pty, no raw mode, Ctrl-C may abort normally.
+        try:
+            shell.cleanup_leftovers()
+        except Exception as e:
+            log("[!] %s: %s" % (type(e).__name__, e))
+            sys.exit(1)
+        return
+
+    # Keep Ctrl-C flowing to the remote pty (raw mode) rather than killing us.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
     try:
         shell.run()
     except Exception as e:

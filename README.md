@@ -36,6 +36,7 @@ smbshell.py SERVER -u USER -p PASSWORD [options]
 | `--edit EDIT_EXE`| upload a local [Microsoft Edit](https://github.com/microsoft/edit) `edit.exe` and put it on `PATH`, so `edit` works in the remote shell (removed on exit) |
 | `--escape CHAR`  | escape character for the in-session transfer prompt (default `~`; `^X` for a control char, `none` to disable) |
 | `--keep`         | leave the payload + service on the target (debugging) |
+| `--cleanup`      | connect, delete every leftover artifact from past sessions (`cpt_*` payloads, tool dirs and services under `C:\Windows\Temp`), then exit without spawning a shell |
 
 ### File transfer (ssh-style escape)
 
@@ -105,6 +106,9 @@ smbshell.py 192.168.56.106 -u olivier -p betterpassword --escape '^]'
 
 # pass-the-hash against a domain host
 smbshell.py dc01.lab.local -u Administrator -d LAB -H :fc525c9683e8fe067095ba2ddc971889
+
+# sweep leftovers from crashed or --keep sessions, then exit (no shell)
+smbshell.py 192.168.56.106 -u olivier -p betterpassword --cleanup
 ```
 
 Type `exit` (or quit the remote process) to end the session; the tool restores
@@ -165,6 +169,14 @@ your terminal and removes everything it created.
   `edit` works in both cmd and PowerShell, and both the file and the dir are
   deleted on exit (left in place with `--keep`). The architecture of `edit.exe`
   is up to you — ship an `x64` build for a 64-bit target.
+- Every on-target artifact — the payload `cpt_<token>.ps1`, the tool dir
+  `cpt_<token>\`, and the service `cpt_<token>` — shares one prefix
+  (`ARTIFACT_PREFIX`, `cpt_`). Normal exit removes the current session's own
+  artifacts by exact name; `--cleanup` instead sweeps **all** `cpt_*` payloads,
+  tool dirs and services under `C:\Windows\Temp` and in the service database,
+  which is how you reclaim leftovers from a session that crashed or ran with
+  `--keep` (whose random token you no longer know). It authenticates, deletes,
+  and exits — it never spawns a shell, so it's safe to run unattended.
 - Full-screen apps like `edit` probe the host terminal with query escape
   sequences — OSC **4/5** (palette) and **10/11/12** (fg/bg/cursor) colour
   queries, DA, DSR, the kitty-keyboard query, XTVERSION, and
