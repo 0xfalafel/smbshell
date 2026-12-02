@@ -1,5 +1,7 @@
 # smbshell.py — a fully-interactive ConPTY shell over SMB
 
+![Live demo](./demo.gif)
+
 A psexec-style remote shell that gives you a **fully interactive terminal** on a
 Windows target, tunnelled entirely over SMB (port 445). Where classic `psexec`
 pipes line-buffered stdin/stdout, `smbshell.py` spawns a **Windows Pseudo
