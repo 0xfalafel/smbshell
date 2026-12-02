@@ -1523,12 +1523,15 @@ class SmbShell(object):
         import termios
         import tty
 
-        rows, cols = 24, 80
-        try:
-            ts = os.get_terminal_size()
-            cols, rows = ts.columns, ts.lines
-        except OSError:
-            pass
+        # Latch SIGWINCH as early as possible (not after raw-mode setup below)
+        # so a resize during SMB connect/upload/service-create isn't lost; the
+        # resize thread, started much later, picks it up on its first tick.
+        prev_winch = None
+        if sys.stdin.isatty():
+            try:
+                prev_winch = signal.signal(signal.SIGWINCH, lambda *_: self.winch.set())
+            except (ValueError, OSError):
+                prev_winch = None  # not on main thread / unsupported
 
         ctrl = self._connect()
         log("[+] Authenticated to %s as %s\\%s (%s)" % (
@@ -1537,6 +1540,18 @@ class SmbShell(object):
         if self.edit_path:
             self.upload_edit(ctrl)
         ctrl.close()  # delivery only; everything else uses dedicated connections
+
+        # Capture terminal size HERE, not at the top of run(). The SMB work
+        # above takes a couple of seconds; sampling now carries the freshest
+        # size into the service binpath, so the ConPTY is created at the right
+        # dimensions and the first prompt renders correctly. Still falls back
+        # to 24x80 when stdout is not a tty.
+        rows, cols = 24, 80
+        try:
+            ts = os.get_terminal_size()
+            cols, rows = ts.columns, ts.lines
+        except OSError:
+            pass
 
         svc_conn = self.start_service(rows, cols)
 
@@ -1559,15 +1574,10 @@ class SmbShell(object):
 
         stdin_fd = sys.stdin.fileno()
         old = None
-        prev_winch = None
         interactive = sys.stdin.isatty()
         if interactive:
             old = termios.tcgetattr(stdin_fd)
             tty.setraw(stdin_fd)
-            try:
-                prev_winch = signal.signal(signal.SIGWINCH, lambda *_: self.winch.set())
-            except (ValueError, OSError):
-                prev_winch = None  # not on main thread / unsupported
         # Share terminal state with the escape/transfer prompt (see _command_prompt).
         self._stdin_fd = stdin_fd
         self._old_termios = old
@@ -1575,6 +1585,11 @@ class SmbShell(object):
 
         rt = threading.Thread(target=self.reader_loop, args=(conn_out, tid_out, fid_out), daemon=True)
         rt.start()
+        # Prime the resize event so the loop's first tick fires immediately, not
+        # after the 300 ms wait. That re-sends the current size to the ConPTY as
+        # soon as we are attached, correcting any resize that slipped between
+        # the size capture above and the shell actually coming up.
+        self.winch.set()
         zt = threading.Thread(target=self.resize_loop, args=(conn_ctl, tid_ctl, fid_ctl), daemon=True)
         zt.start()
 
