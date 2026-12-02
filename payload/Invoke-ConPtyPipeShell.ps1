@@ -27,11 +27,25 @@ $ErrorActionPreference = "Stop"
 # name. CreateProcess below inherits this process's environment, so the spawned
 # shell sees the change.
 if ($EditDir -ne "") { $env:Path = $EditDir + ";" + $env:Path }
-# Default powershell.exe: enable PSReadLine Emacs edit mode (Ctrl-A/E/K/...).
-# More usable over a high-latency SMB pty than arrow-key history recall.
-# -c "powershell.exe -NoProfile" (or any other arg) opts out.
+# Default powershell.exe gets two tweaks baked in. Base64-encoded so the whole
+# init payload crosses cmd.exe /c "..." and PowerShell -Command without any
+# nested-quote escaping. -c "powershell.exe -NoProfile" (or any other arg)
+# opts out, because the exact-string match no longer holds.
+#   1. PSReadLine Emacs edit mode (Ctrl-A/E/K/...) - more usable over the
+#      high-latency SMB pty than arrow-key history recall.
+#   2. A prompt function that emits OSC 7 ('ESC ] 7 ; file://host/path BEL')
+#      on each prompt. The client sniffs that to track the shell's cwd so the
+#      ~C transfer prompt opens in whatever folder the shell is currently in.
 if ($Command -eq "powershell.exe") {
-    $Command = 'powershell.exe -NoExit -Command "Set-PSReadLineOption -EditMode Emacs"'
+    $init = @'
+Set-PSReadLineOption -EditMode Emacs
+function global:prompt {
+    $p = $PWD.Path
+    [char]27 + ']7;file://' + $env:COMPUTERNAME + '/' + ($p -replace '\\','/') + [char]7 + 'PS ' + $p + '> '
+}
+'@
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($init))
+    $Command = "powershell.exe -NoExit -EncodedCommand $enc"
 }
 $source = @"
 using System;

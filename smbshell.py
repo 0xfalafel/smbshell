@@ -44,6 +44,7 @@ import string
 import sys
 import threading
 import time
+import urllib.parse
 
 try:
     from impacket.smbconnection import SMBConnection
@@ -74,11 +75,25 @@ $ErrorActionPreference = "Stop"
 # name. CreateProcess below inherits this process's environment, so the spawned
 # shell sees the change.
 if ($EditDir -ne "") { $env:Path = $EditDir + ";" + $env:Path }
-# Default powershell.exe: enable PSReadLine Emacs edit mode (Ctrl-A/E/K/...).
-# More usable over a high-latency SMB pty than arrow-key history recall.
-# -c "powershell.exe -NoProfile" (or any other arg) opts out.
+# Default powershell.exe gets two tweaks baked in. Base64-encoded so the whole
+# init payload crosses cmd.exe /c "..." and PowerShell -Command without any
+# nested-quote escaping. -c "powershell.exe -NoProfile" (or any other arg)
+# opts out, because the exact-string match no longer holds.
+#   1. PSReadLine Emacs edit mode (Ctrl-A/E/K/...) - more usable over the
+#      high-latency SMB pty than arrow-key history recall.
+#   2. A prompt function that emits OSC 7 ('ESC ] 7 ; file://host/path BEL')
+#      on each prompt. The client sniffs that to track the shell's cwd so the
+#      ~C transfer prompt opens in whatever folder the shell is currently in.
 if ($Command -eq "powershell.exe") {
-    $Command = 'powershell.exe -NoExit -Command "Set-PSReadLineOption -EditMode Emacs"'
+    $init = @'
+Set-PSReadLineOption -EditMode Emacs
+function global:prompt {
+    $p = $PWD.Path
+    [char]27 + ']7;file://' + $env:COMPUTERNAME + '/' + ($p -replace '\\','/') + [char]7 + 'PS ' + $p + '> '
+}
+'@
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($init))
+    $Command = "powershell.exe -NoExit -EncodedCommand $enc"
 }
 $source = @"
 using System;
@@ -401,9 +416,11 @@ class SmbShell(object):
         self._interactive = False
 
         # Working directory for the transfer prompt. It is the prompt's own base
-        # for relative remote paths - NOT the interactive shell's cwd, which the
-        # separate SMB transfer session can't see. Shown in the prompt, set with
-        # 'cd'. C:\Windows\Temp is a predictable, writable default for uploads.
+        # for relative remote paths - the separate SMB transfer session can't see
+        # the pty shell's cwd directly, so the default PowerShell prompt emits
+        # OSC 7 ('ESC]7;file://host/path') on every prompt and _emit_osc below
+        # sniffs it to keep this in step. Still settable from the prompt with
+        # 'cd'. C:\Windows\Temp is the pre-first-prompt fallback (always writable).
         self.rcwd = r"C:\Windows\Temp"
 
         # Streaming filter state for stripping terminal *queries* from pty output
@@ -685,6 +702,12 @@ class SmbShell(object):
     #   OSC 10/11/12   ESC ] 1[012] ; ?
     #   OSC 4/5        ESC ] [45] ; <n> ; ?
     _OSC_COLOR_QUERY = re.compile(rb"^\x1b\](?:1[012];|[45];[0-9]+;)\?")
+    # OSC 7 cwd report ('ESC]7;file://host/path ST'). The default PowerShell
+    # prompt we install emits one on every prompt so the ~C transfer prompt can
+    # open in the shell's current folder; we sniff it here and still pass it
+    # through, since local terminals use it for their own tab cwd. Terminator
+    # is BEL (0x07) or ST (ESC '\'); host is captured to skip past, path kept.
+    _OSC_CWD = re.compile(rb"^\x1b\]7;file://[^/\x07\x1b]*/([^\x07\x1b]*)(?:\x07|\x1b\\)$")
     # CSI queries that elicit a reply. We match the *whole* CSI sequence so normal
     # output (SGR colours, cursor moves, mode sets ?...h/l, title push/pop 22/23 t)
     # is never touched - only these report requests are dropped:
@@ -769,8 +792,27 @@ class SmbShell(object):
         return bytes(res)
 
     def _emit_osc(self, buf):
-        """A complete OSC sequence: drop it if it is a colour query, else keep it."""
-        return b"" if self._OSC_COLOR_QUERY.match(bytes(buf)) else bytes(buf)
+        """A complete OSC sequence: drop it if it is a colour query, else keep
+        it. OSC 7 cwd reports are also sniffed (self.rcwd) on the way through."""
+        b = bytes(buf)
+        m = self._OSC_CWD.match(b)
+        if m:
+            self._update_rcwd_from_osc7(m.group(1))
+        return b"" if self._OSC_COLOR_QUERY.match(b) else b
+
+    def _update_rcwd_from_osc7(self, path_bytes):
+        """Decode an OSC 7 'file://host/<path>' payload and, if it parses as a
+        Windows drive-letter path, update self.rcwd so the ~C transfer prompt
+        opens in the shell's current dir. The remote prompt sends $PWD.Path with
+        '\\' already turned into '/'; URL-decode then flip the slashes back.
+        Unparseable payloads are ignored (self.rcwd keeps its prior value)."""
+        try:
+            s = urllib.parse.unquote(path_bytes.decode("utf-8", "replace"))
+        except Exception:
+            return
+        p = s.replace("/", "\\")
+        if re.match(r"^[A-Za-z]:(\\|$)", p):
+            self.rcwd = normalize_win_path(p)
 
     def _emit_csi(self, buf):
         """A complete CSI sequence: drop it if it is a terminal query, else keep it."""
@@ -1205,7 +1247,7 @@ class SmbShell(object):
             self._pr("[*] Transfer prompt - 'help' for commands, "
                      "empty line (or Ctrl-C) to resume.")
             while True:
-                line = self._read_line_raw("smbshell:%s> " % self.rcwd)
+                line = self._read_line_raw("smbshell %s> " % self.rcwd)
                 if line is None:             # Ctrl-C / Ctrl-D / EOF -> resume
                     break
                 line = line.strip()
