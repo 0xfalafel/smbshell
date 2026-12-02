@@ -7,7 +7,7 @@ Windows target, tunnelled entirely over SMB (port 445). Where classic `psexec`
 pipes line-buffered stdin/stdout, `smbshell.py` spawns a **Windows Pseudo
 Console (ConPTY)** on the target and relays its raw byte stream, so you get:
 
-- arrow keys, history, tab-completion (cmd + PowerShell PSReadLine)
+- arrow keys, history, tab-completion (cmd + PowerShell PSReadLine, with `-EditMode Emacs` set by default so Ctrl-A/E/K/… work)
 - `Ctrl-C` / signals delivered to the remote process
 - full ANSI colour and cursor control, full-screen TUIs
 - **live window resize** (`SIGWINCH` → `ResizePseudoConsole`)

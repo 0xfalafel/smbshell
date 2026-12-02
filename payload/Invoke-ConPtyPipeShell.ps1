@@ -27,6 +27,12 @@ $ErrorActionPreference = "Stop"
 # name. CreateProcess below inherits this process's environment, so the spawned
 # shell sees the change.
 if ($EditDir -ne "") { $env:Path = $EditDir + ";" + $env:Path }
+# Default powershell.exe: enable PSReadLine Emacs edit mode (Ctrl-A/E/K/...).
+# More usable over a high-latency SMB pty than arrow-key history recall.
+# -c "powershell.exe -NoProfile" (or any other arg) opts out.
+if ($Command -eq "powershell.exe") {
+    $Command = 'powershell.exe -NoExit -Command "Set-PSReadLineOption -EditMode Emacs"'
+}
 $source = @"
 using System;
 using System.IO;
