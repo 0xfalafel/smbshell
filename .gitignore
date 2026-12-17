@@ -12,7 +12,5 @@ dist/
 venv/
 
 # Local test artifacts
-edit.exe
-*.exe
 hi.txt
 hello.txt
