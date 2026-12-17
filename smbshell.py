@@ -439,6 +439,15 @@ class SmbShell(object):
         # 4=inside CSI.
         self._osc_state = 0
         self._osc_buf = bytearray()
+        # Defer a trailing 'show cursor' (CSI ?25h) past the end of a read so
+        # back-to-back PSReadLine renders stay under one 'cursor hidden' bracket.
+        # PSReadLine emits the input-line render as two pipe writes a couple of
+        # ms apart (a vestigial 'home + first prompt char + show' then the real
+        # 'position + text + show'); the cursor visibly flashes at column 2
+        # between them. Strip the trailing show on each read, flag it pending,
+        # and let _cursor_restorer put it back once output has been idle.
+        self._cursor_pending_show = False
+        self._cursor_last_write = 0.0
         # Streaming filter state for stripping terminal query *replies* from stdin
         # (see _filter_input) before they reach the remote app.
         self._in_state = 0
@@ -995,6 +1004,50 @@ class SmbShell(object):
         self._in_state = st
         return bytes(res)
 
+    _CUR_SHOW = b"\x1b[?25h"
+    _CUR_HIDE = b"\x1b[?25l"
+    _CURSOR_IDLE = 0.02   # 20 ms: how long output must be quiet before the
+                          # deferred show-cursor is written back out.
+
+    def _defer_cursor_show(self, data):
+        """Fold back-to-back PSReadLine renders under one 'cursor hidden'
+        bracket by stripping a trailing CSI ?25h (show cursor) and flagging it
+        pending; _cursor_restorer emits it later. If the stream itself ends
+        with CSI ?25l (hide) - e.g. vim - we clear the pending flag so the
+        cursor stays hidden as the app intended.
+
+        Only the LAST pair in the chunk matters: any interleaved show/hide
+        earlier in the chunk is left as-is (there is no gap between them for
+        the terminal to render a wrong-position cursor into).
+        """
+        last_show = data.rfind(self._CUR_SHOW)
+        last_hide = data.rfind(self._CUR_HIDE)
+        if last_show > last_hide:
+            data = data[:last_show] + data[last_show + len(self._CUR_SHOW):]
+            self._cursor_pending_show = True
+        elif last_hide > last_show:
+            self._cursor_pending_show = False
+        return data
+
+    def _cursor_restorer(self):
+        """Background thread: once pty output has been idle for _CURSOR_IDLE
+        seconds, put back the show-cursor that _defer_cursor_show held. During
+        fast typing, renders arrive closer together than that, so the cursor
+        stays hidden across them and never flashes at the vestigial position."""
+        out = sys.stdout.buffer
+        step = self._CURSOR_IDLE / 2
+        while not self.stop.wait(step):
+            if not self._cursor_pending_show:
+                continue
+            if time.monotonic() - self._cursor_last_write < self._CURSOR_IDLE:
+                continue
+            with self.io_lock:
+                if not self._cursor_pending_show:
+                    continue
+                out.write(self._CUR_SHOW)
+                out.flush()
+                self._cursor_pending_show = False
+
     def reader_loop(self, conn, tid, fid):
         """pty output (remote) -> local stdout."""
         out = sys.stdout.buffer
@@ -1011,11 +1064,14 @@ class SmbShell(object):
                 data = self._filter_output(data)
                 if not data:
                     continue
+                data = self._defer_cursor_show(data)
                 # Serialize with the local command prompt so remote output never
                 # interleaves with it (see _command_prompt).
                 with self.io_lock:
-                    out.write(data)
-                    out.flush()
+                    if data:
+                        out.write(data)
+                        out.flush()
+                    self._cursor_last_write = time.monotonic()
         finally:
             self.stop.set()
 
@@ -1319,6 +1375,13 @@ class SmbShell(object):
         line resumes the pty session."""
         # Hold io_lock for the whole prompt so reader_loop can't print over it.
         with self.io_lock:
+            # The pty-side renderer (PSReadLine) may have left the cursor
+            # hidden - we strip and defer its show-cursor to kill a per-keystroke
+            # flicker. Make sure it is visible before we own stdout for the
+            # transfer prompt.
+            if self._cursor_pending_show:
+                sys.stdout.buffer.write(self._CUR_SHOW)
+                self._cursor_pending_show = False
             self._pr()
             self._pr("[*] Transfer prompt - 'help' for commands, "
                      "empty line (or Ctrl-C) to resume.")
@@ -1672,6 +1735,9 @@ class SmbShell(object):
         self.winch.set()
         zt = threading.Thread(target=self.resize_loop, args=(conn_ctl, tid_ctl, fid_ctl), daemon=True)
         zt.start()
+        # Puts back the deferred show-cursor once pty output goes quiet.
+        ct = threading.Thread(target=self._cursor_restorer, daemon=True)
+        ct.start()
 
         try:
             self.writer_loop(conn_in, tid_in, fid_in)
