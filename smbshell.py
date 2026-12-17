@@ -1172,6 +1172,10 @@ class SmbShell(object):
             if b == 0x09:                    # Tab -> path completion
                 self._complete_line(prompt, buf)
                 continue
+            if b == 0x0c:                    # Ctrl-L -> clear screen, redraw
+                sys.stdout.buffer.write(b"\x1b[H\x1b[2J")
+                self._redraw(prompt, buf)
+                continue
             if b < 0x20:                     # ignore other control bytes
                 continue
             buf.append(b)
@@ -1378,6 +1382,9 @@ class SmbShell(object):
                     self._pr("local dir:  %s" % os.getcwd())
                 except OSError as e:
                     self._pr("[!] lcd failed: %s" % e)
+        elif cmd in ("clear", "cls"):
+            sys.stdout.buffer.write(b"\x1b[H\x1b[2J")
+            sys.stdout.buffer.flush()
         elif cmd in ("help", "?"):
             self._pr("  get <remote> [local]   download to the local current folder (keeps the name)")
             self._pr("  put <local> [remote]   upload (to the remote dir below if no path given)")
@@ -1385,6 +1392,7 @@ class SmbShell(object):
             self._pr("  lls [local|glob]       list a local dir, or files matching a glob (e.g. lls *.txt)")
             self._pr("  cd [dir] / pwd         show or change the remote dir (base for relative paths)")
             self._pr("  lcd [dir] / lpwd       show or change the local dir")
+            self._pr("  clear / cls / Ctrl-L   clear the screen")
             self._pr("  exit / <empty line>    leave this prompt, back to the shell")
             self._pr("  (to end the whole session, use the '%s.' escape)" % escape_display(self.escape))
             self._pr("  a relative remote path is taken under the remote dir; 'C:\\...' is absolute")
