@@ -69,6 +69,9 @@ smbshell.py SERVER -u USER -p PASSWORD [options]
 | `-p, --password` | password |
 | `-d, --domain`   | domain (default: workgroup / local) |
 | `-H, --hashes LM:NT` | pass-the-hash instead of a password (`:NT` is fine) |
+| `-k, --kerberos` | use Kerberos authentication. With no secret supplied, pulls a TGT from the ccache file in `KRB5CCNAME` (populated by `kinit` or `impacket-getTGT`); otherwise uses the `-p` / `-H` / `--aes-key` value. For SPN resolution the target should be a hostname/FQDN, not an IP. |
+| `--aes-key HEXKEY` | AES128/256 Kerberos key (hex). Implies `-k`. |
+| `--dc-ip IP`     | IP or hostname of the KDC (domain controller). Defaults to the domain part of the target. |
 | `-P, --port`     | SMB port (default 445) |
 | `-c, --command`  | process to run in the pty (default `powershell.exe`) |
 | `--cmd`          | spawn `cmd.exe` instead of the default `powershell.exe` |
@@ -145,6 +148,17 @@ smbshell.py 192.168.56.106 -u olivier -p betterpassword --escape '^]'
 
 # pass-the-hash against a domain host
 smbshell.py dc01.lab.local -u Administrator -d LAB -H :fc525c9683e8fe067095ba2ddc971889
+
+# Kerberos against a domain host (password-less; needs the FQDN for SPN resolution)
+smbshell.py dc01.lab.local -u Administrator -p p@ss -d LAB.LOCAL -k --dc-ip 10.0.0.1
+
+# Kerberos with an existing ticket from the KRB5CCNAME ccache (kinit / getTGT)
+KRB5CCNAME=./administrator.ccache \
+    smbshell.py dc01.lab.local -u Administrator -d LAB.LOCAL -k --dc-ip 10.0.0.1
+
+# Kerberos with an AES key (overkey / --aes-key implies -k)
+smbshell.py dc01.lab.local -u Administrator -d LAB.LOCAL \
+    --aes-key b1a8f1...e3 --dc-ip 10.0.0.1
 
 # sweep leftovers from crashed or --keep sessions, then exit (no shell)
 smbshell.py 192.168.56.106 -u olivier -p betterpassword --cleanup

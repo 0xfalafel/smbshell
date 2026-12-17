@@ -27,6 +27,8 @@ Examples:
     smbshell.py 192.168.56.106 -u olivier -p betterpassword --cmd        # cmd.exe
     smbshell.py 192.168.56.106 -u olivier -p betterpassword --edit ./edit.exe
     smbshell.py dc01.lab.local -u admin -d LAB -H :<nthash>
+    smbshell.py dc01.lab.local -u admin -d LAB.LOCAL -k --dc-ip 10.0.0.1 # Kerberos
+    smbshell.py dc01.lab.local -u admin -k                               # use KRB5CCNAME ccache
 
 For authorized security testing / administration only.
 """
@@ -374,7 +376,8 @@ def enable_keepalive(conn):
 
 class SmbShell(object):
     def __init__(self, target, username, password, domain, lmhash, nthash,
-                 port, command, keep, edit_path=None, escape=ord("~")):
+                 port, command, keep, edit_path=None, escape=ord("~"),
+                 do_kerberos=False, aes_key="", kdc_host=None):
         self.target = target
         self.username = username
         self.password = password
@@ -386,6 +389,14 @@ class SmbShell(object):
         self.keep = keep
         self.edit_path = edit_path                         # local edit.exe to upload, or None
         self.escape = escape                               # escape byte value, or None to disable
+        self.do_kerberos = do_kerberos                     # use kerberosLogin() instead of login()
+        self.aes_key = aes_key                             # Kerberos AES128/256 key (hex)
+        self.kdc_host = kdc_host                           # DC/KDC IP or hostname, or None
+        # SPN target for Kerberos. When `target` is an IP, kerberosLogin would
+        # ask the KDC for 'cifs/<ip>' which does not exist in AD. Resolved lazily
+        # on the first _connect() via an anonymous SMB negotiate (like nxc does),
+        # then cached for every connection the session opens.
+        self._spn_target = None
 
         token = rand_name(8)
         base = ARTIFACT_PREFIX + token                     # cpt_<token>
@@ -434,9 +445,70 @@ class SmbShell(object):
         self._in_buf = bytearray()
 
     # -- connections -------------------------------------------------------
+    def _resolve_spn_target(self):
+        """Figure out the hostname to use for the Kerberos SPN. The target the
+        user types may be an IP, a bare NetBIOS name, or the domain's FQDN
+        (which can resolve to a DC but doesn't match the server's real SPN).
+        Probe the server to get its reported DNS name and use that; cache the
+        result for every later connection.
+
+        An SMB negotiate alone doesn't carry the server's hostname - it arrives
+        in the NTLMSSP Type-2 challenge's TargetInfo block during session setup.
+        So the probe fires a null-session NTLM login: impacket parses the
+        challenge and populates _Session['ServerDNSHostName'] regardless of
+        whether the login itself is accepted (DCs usually refuse '' creds).
+        """
+        if self._spn_target is not None:
+            return self._spn_target
+        name = ""
+        try:
+            probe = SMBConnection(self.target, self.target, sess_port=self.port,
+                                  timeout=LOGIN_TIMEOUT)
+            try:
+                probe.login('', '')                        # just enough to trigger NTLMSSP
+            except Exception:
+                pass                                       # expected on hardened DCs
+            for getter in ("getServerDNSHostName", "getServerName"):
+                try:
+                    v = getattr(probe, getter)() or ""
+                except Exception:
+                    v = ""
+                v = v.strip().rstrip("\x00")
+                if v and v.upper() != "N/A":
+                    name = v
+                    break
+            try:
+                probe.close()
+            except Exception:
+                pass
+        except Exception as e:
+            log("[!] Could not probe server for SPN resolution (%s); using %r." % (e, self.target))
+            self._spn_target = self.target
+            return self._spn_target
+        if not name:
+            log("[!] Server did not report a hostname; using %r as SPN target." % self.target)
+            self._spn_target = self.target
+            return self._spn_target
+        self._spn_target = name
+        if name.lower() != self.target.lower():
+            log("[+] Kerberos SPN target resolved: cifs/%s (socket -> %s)" % (name, self.target))
+        return self._spn_target
+
     def _connect(self, timeout=LOGIN_TIMEOUT):
-        c = SMBConnection(self.target, self.target, sess_port=self.port, timeout=timeout)
-        c.login(self.username, self.password, self.domain, self.lmhash, self.nthash)
+        if self.do_kerberos:
+            # Keep the IP for the TCP socket but use the hostname for the SPN,
+            # otherwise the KDC returns KDC_ERR_S_PRINCIPAL_UNKNOWN for cifs/<ip>.
+            remote_name = self._resolve_spn_target()
+            c = SMBConnection(remote_name, self.target, sess_port=self.port, timeout=timeout)
+            # useCache=True lets `-k` alone pick up an existing TGT from KRB5CCNAME
+            # (klist / kinit / impacket-getTGT output) when no secret is supplied.
+            # Any of password / NT hash / AES key still overrides the cache.
+            c.kerberosLogin(self.username, self.password, self.domain,
+                            self.lmhash, self.nthash, self.aes_key,
+                            self.kdc_host, useCache=True)
+        else:
+            c = SMBConnection(self.target, self.target, sess_port=self.port, timeout=timeout)
+            c.login(self.username, self.password, self.domain, self.lmhash, self.nthash)
         return c
 
     # -- delivery ----------------------------------------------------------
@@ -1644,6 +1716,17 @@ def parse_args(argv):
     p.add_argument("-p", "--password", default="", help="password")
     p.add_argument("-d", "--domain", default="", help="domain (default: workgroup)")
     p.add_argument("-H", "--hashes", metavar="LM:NT", help="NTLM hashes, format LM:NT (or :NT)")
+    p.add_argument("-k", "--kerberos", action="store_true",
+                   help="use Kerberos authentication. Grabs credentials from the ccache "
+                        "file in KRB5CCNAME if no secret is given, otherwise uses the "
+                        "-p / -H / --aes-key value. For SPN resolution, the target should "
+                        "be the FQDN (not an IP).")
+    p.add_argument("--aes-key", default="", metavar="HEXKEY",
+                   help="AES key for Kerberos authentication (128 or 256 bits, hex). "
+                        "Implies -k.")
+    p.add_argument("--dc-ip", default=None, metavar="IP",
+                   help="IP address or hostname of the domain controller (KDC). "
+                        "If omitted, the domain part of the target is used.")
     p.add_argument("-P", "--port", type=int, default=445, help="SMB port (default 445)")
     p.add_argument("-c", "--command", default=None,
                    help="process to spawn in the pty (default powershell.exe)")
@@ -1684,6 +1767,10 @@ def main():
         log("[!] --edit: file not found: %s" % args.edit)
         sys.exit(1)
 
+    # --aes-key implies -k, matching impacket's convention.
+    if args.aes_key and not args.kerberos:
+        args.kerberos = True
+
     try:
         escape = parse_escape(args.escape)
     except ValueError as e:
@@ -1694,6 +1781,7 @@ def main():
         target=args.server, username=args.username, password=args.password,
         domain=args.domain, lmhash=lmhash, nthash=nthash, port=args.port,
         command=args.command, keep=args.keep, edit_path=args.edit, escape=escape,
+        do_kerberos=args.kerberos, aes_key=args.aes_key, kdc_host=args.dc_ip,
     )
 
     if args.cleanup:
